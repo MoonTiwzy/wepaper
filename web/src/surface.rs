@@ -98,6 +98,9 @@ pub fn create(options: &SurfaceOptions, content: &impl IsA<gtk::Widget>) -> gtk:
     window.set_keyboard_mode(KeyboardMode::None);
 
     paint_black(&window);
+    // Nothing of it shows until the page has loaded: what was on the output before
+    // stays in view under it, and the page then comes in over that ([`reveal`]).
+    window.set_opacity(0.0);
     if options.passthrough {
         content.set_can_target(false);
         // The surface exists from realize on; an empty input region there makes the
@@ -109,6 +112,26 @@ pub fn create(options: &SurfaceOptions, content: &impl IsA<gtk::Widget>) -> gtk:
         });
     }
     window
+}
+
+/// Brings a window made by [`create`] into view over `lasts`, slow at both ends, and
+/// calls `shown` when all of it is there.
+pub fn reveal(window: &gtk::Window, lasts: std::time::Duration, shown: impl Fn() + 'static) {
+    if lasts.is_zero() {
+        window.set_opacity(1.0);
+        return shown();
+    }
+    let window = window.clone();
+    let began = std::time::Instant::now();
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let t = (began.elapsed().as_secs_f64() / lasts.as_secs_f64()).min(1.0);
+        window.set_opacity(t * t * (3.0 - 2.0 * t));
+        if t < 1.0 {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        shown();
+        gtk::glib::ControlFlow::Break
+    });
 }
 
 /// Black behind the page, so that a wallpaper that is still loading is not a white flash.

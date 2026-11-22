@@ -216,10 +216,15 @@ struct Running {
 
 /// A renderer plugin's process for one output.
 pub struct Renderer {
-    child: Child,
+    /// There until the process is seen off.
+    child: Option<Child>,
     pub plugin: String,
     /// It stopped reading its input, and that was said once.
     deaf: bool,
+    /// What it wrote that is not a whole line yet.
+    heard: Vec<u8>,
+    /// It said its wallpaper is up.
+    ready: bool,
 }
 
 impl Renderer {
@@ -228,7 +233,7 @@ impl Renderer {
     /// The pipe does not block: a process that stopped reading loses the message
     /// (and is told so in the log once) and never holds the daemon up.
     pub fn send(&mut self, message: &Value) -> bool {
-        let Some(pipe) = self.child.stdin.as_mut() else { return false };
+        let Some(pipe) = self.child.as_mut().and_then(|child| child.stdin.as_mut()) else { return false };
         let mut line = message.to_json();
         line.push('\n');
         match pipe.write_all(line.as_bytes()) {
@@ -245,23 +250,55 @@ impl Renderer {
 
     /// Whether the process is still there.
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// Reads what the process wrote since last asked (its events, a line each), and
+    /// says whether it has told that its wallpaper is up: loaded, and in full view.
+    /// Asked now and then also after that: a pipe nobody reads fills up, and the
+    /// process would wait on it.
+    pub fn ready(&mut self) -> bool {
+        use std::io::Read;
+        let Some(pipe) = self.child.as_mut().and_then(|child| child.stdout.as_mut()) else {
+            return self.ready;
+        };
+        let mut chunk = [0u8; 4096];
+        // The pipe does not block: this takes what is there.
+        while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+            self.heard.extend_from_slice(&chunk[..read]);
+        }
+        while let Some(end) = self.heard.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.heard.drain(..=end).collect();
+            let event = std::str::from_utf8(&line).ok().and_then(|text| wepaper_json::parse(text).ok());
+            if event.is_some_and(|event| event.get("event").as_str() == Some("ready")) {
+                self.ready = true;
+            }
+        }
+        // A process that writes no lines is not kept in memory.
+        if self.heard.len() > 1 << 16 {
+            self.heard.clear();
+        }
+        self.ready
     }
 }
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        // It leaves on `quit` or when its input closes; if it does neither, it is made to.
+        // It leaves on `quit` or when its input closes; if it does neither in half a
+        // second, it is made to. Nobody waits for it here: the daemon draws on.
         let _ = self.send(&obj! { "cmd" => "quit" });
-        drop(self.child.stdin.take());
-        for _ in 0..20 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
+        let Some(mut child) = self.child.take() else { return };
+        drop(child.stdin.take());
+        let _ = std::thread::Builder::new().name("plugin reaper".to_owned()).spawn(move || {
+            for _ in 0..20 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -392,15 +429,22 @@ impl Plugins {
             .current_dir(&manifest.dir)
             .env("WEPAPER_SOCKET", &self.socket)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null());
+            .stdout(Stdio::piped());
         if let Some(frames) = &frames {
             use std::os::unix::process::CommandExt;
             let from = frames.as_raw_fd();
-            // SAFETY: `dup2` is async-signal-safe, and `from` stays open until the
-            // spawn below has returned.
+            // SAFETY: `dup2` and `fcntl` are async-signal-safe, and `from` stays open
+            // until the spawn below has returned.
             unsafe {
                 command.pre_exec(move || {
-                    if libc::dup2(from, FRAMES_FD) < 0 {
+                    // The copy at 3 is the plugin's; a descriptor that is 3 already
+                    // only has to stay open in it.
+                    let made = if from == FRAMES_FD {
+                        libc::fcntl(from, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(from, FRAMES_FD)
+                    };
+                    if made < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -410,16 +454,26 @@ impl Plugins {
         let child = command
             .spawn()
             .map_err(|e| format!("{} could not be started: {e}", manifest.program().display()))?;
-        // Ours is closed now: the device's program sees its input end when the plugin goes.
+        // Ours is closed now: the frames end when the plugin goes.
         drop(frames);
-        if let Some(pipe) = &child.stdin {
+        for pipe in
+            [child.stdin.as_ref().map(AsRawFd::as_raw_fd), child.stdout.as_ref().map(AsRawFd::as_raw_fd)]
+                .into_iter()
+                .flatten()
+        {
             // SAFETY: sets a flag on a descriptor this process owns.
             unsafe {
-                let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
-                libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let flags = libc::fcntl(pipe, libc::F_GETFL);
+                libc::fcntl(pipe, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
-        Ok(Renderer { child, plugin: manifest.id.clone(), deaf: false })
+        Ok(Renderer {
+            child: Some(child),
+            plugin: manifest.id.clone(),
+            deaf: false,
+            heard: Vec::new(),
+            ready: false,
+        })
     }
 }
 

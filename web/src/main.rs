@@ -44,6 +44,9 @@ const NO_SUCH_OUTPUT: u8 = 2;
 /// How many times a page whose process died is loaded again before giving up.
 const CRASHES_FORGIVEN: u32 = 3;
 
+/// How long a page may take to load before it is shown as far as it got.
+const LOAD_PATIENCE: Duration = Duration::from_secs(4);
+
 /// Why the plugin cannot go on, and the code to exit with.
 struct Fatal {
     message: String,
@@ -137,6 +140,10 @@ fn run(args: Args) -> Result<u8, Fatal> {
         frames_paused: Rc::new(Cell::new(false)),
         device_look: Rc::new(RefCell::new(frames::Look::default())),
         stage: RefCell::new(None),
+        curtain: RefCell::new(None),
+        fade: Duration::from_secs_f32(args.fade),
+        // A device's page is in nobody's view: there is nothing to bring in.
+        shown: Cell::new(args.frames.is_some()),
     });
     session.page.set_muted(args.muted);
 
@@ -147,15 +154,26 @@ fn run(args: Args) -> Result<u8, Fatal> {
             *session.stage.borrow_mut() = Some(stage);
             window
         }
-        None => surface::create(
-            &SurfaceOptions {
-                monitor: &monitor,
-                layer: args.layer,
-                namespace: &args.namespace,
-                passthrough: args.passthrough,
-            },
-            session.page.widget(),
-        ),
+        None => {
+            let window = surface::create(
+                &SurfaceOptions {
+                    monitor: &monitor,
+                    layer: args.layer,
+                    namespace: &args.namespace,
+                    passthrough: args.passthrough,
+                },
+                session.page.widget(),
+            );
+            *session.curtain.borrow_mut() = Some(window.clone());
+            // A page that never says it has loaded is shown as far as it got.
+            let weak = Rc::downgrade(&session);
+            glib::timeout_add_local_once(LOAD_PATIENCE, move || {
+                if let Some(session) = weak.upgrade() {
+                    session.reveal();
+                }
+            });
+            window
+        }
     };
     // A device's frames: taken from the page for as long as the session lasts.
     let _capture = args.frames.map(|frames| {
@@ -311,6 +329,12 @@ struct Session {
     device_look: Rc<RefCell<frames::Look>>,
     /// For a device: the page's hidden window, drawn as finely as the look needs.
     stage: RefCell<Option<frames::Stage>>,
+    /// The window on the output while nothing of it shows yet: the page is loading.
+    curtain: RefCell<Option<gtk::Window>>,
+    /// How long the loaded page takes to come into view.
+    fade: Duration,
+    /// Whether the page is in full view.
+    shown: Cell<bool>,
 }
 
 impl Session {
@@ -377,10 +401,11 @@ impl Session {
         self.page.run(&bridge::paused(paused));
     }
 
-    fn page_event(&self, event: PageEvent) {
+    fn page_event(self: &Rc<Self>, event: PageEvent) {
         match event {
             PageEvent::Loaded => {
                 self.loaded.set(true);
+                self.reveal();
                 self.announce_ready();
             }
             PageEvent::Failed(problem) => self.stop_with(Fatal::new(problem)),
@@ -410,9 +435,23 @@ impl Session {
         }
     }
 
-    /// Tells the daemon the wallpaper is up, once the page has loaded and the surface is mapped.
+    /// Brings the page into view over what the output showed before: once, when the
+    /// page has loaded (or took too long to say so).
+    fn reveal(self: &Rc<Self>) {
+        let Some(window) = self.curtain.borrow_mut().take() else { return };
+        let weak = Rc::downgrade(self);
+        surface::reveal(&window, self.fade, move || {
+            if let Some(session) = weak.upgrade() {
+                session.shown.set(true);
+                session.announce_ready();
+            }
+        });
+    }
+
+    /// Tells the daemon the wallpaper is up, once the page has loaded, the surface
+    /// is mapped and all of the page is in view: what was under it can go.
     fn announce_ready(&self) {
-        if self.loaded.get() && self.mapped.get() && !self.ready.replace(true) {
+        if self.loaded.get() && self.mapped.get() && self.shown.get() && !self.ready.replace(true) {
             emit(&Event::Ready);
         }
     }

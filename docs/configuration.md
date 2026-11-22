@@ -18,6 +18,7 @@ allowed. There need not be one: every setting has a default.
 | `video_hardware` | `false` | Decode video on the GPU. It takes less CPU and a few hundred megabytes more video memory; the default is the other way round. |
 | `video_max_width` | `0` | Video frames are kept no wider than this, and wider videos get a re-encoded copy. `0` means the widest output. |
 | `texture_max_side` | `0` | Textures larger than this on a side are loaded from a smaller level. `0` is no limit. A way to trade sharpness for video memory on a small GPU. |
+| `transition` | `0.5` | Seconds a wallpaper takes to give way to the next: the old one fades into the new, on monitors and on devices. What was shown stays until the new wallpaper has its first frame, so there is no empty moment between the two. `0` changes at once. |
 
 Besides the settings the file can describe [devices](devices.md): outputs that are not
 screens, whose frames go to a program.

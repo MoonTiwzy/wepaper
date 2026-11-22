@@ -93,9 +93,17 @@ program makes its own layer surface. It is started as
 
 ```
 <exec> --dir <wallpaper folder> --file <start file> --output <output name>
-       --layer background|bottom --namespace wepaper --fps <N> --volume <0..100> [--muted]
-       [--passthrough] [--property <name>=<json>]...
+       --layer background|bottom --namespace wepaper --fps <N> --fade <seconds>
+       --volume <0..100> [--muted] [--passthrough] [--property <name>=<json>]...
 ```
+
+What the output showed before stays under the plugin's surface until the wallpaper is up,
+so the surface is to show nothing until the wallpaper has loaded and then bring it into
+view over `--fade` seconds (the daemon's `transition`). When all of it is in view the
+program writes `{"event":"ready"}` on its standard output, a line of its own: the daemon
+then lets go of what was under it. A program that never says so is waited for ten seconds.
+The plugin that drew on an output before a wallpaper of the daemon's own is likewise kept
+until that wallpaper's first frame is on the monitor.
 
 For an output that is a [device](devices.md) there is no surface to make. The program is
 started with
@@ -107,8 +115,9 @@ started with
 
 and draws the wallpaper at that size where nobody sees it, writing each frame to the
 descriptor as raw RGB (three bytes a pixel, rows from the top), at most `--fps` of them a
-second and none while paused. The descriptor is the input of the device's program; a
-plugin that cannot write to it any more exits.
+second and none while paused. The descriptor leads to the daemon, which hands whole frames
+on to the device's program (a device has one program for all its wallpapers, whatever
+draws them); a plugin that cannot write to it any more exits.
 
 Either way it is told what changes on its standard input, one JSON object per line:
 

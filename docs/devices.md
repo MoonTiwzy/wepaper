@@ -63,6 +63,12 @@ ffmpeg -f rawvideo -pix_fmt rgb24 -s "${WEPAPER_WIDTH}x${WEPAPER_HEIGHT}" -r "$W
   nothing is shown on the device any more (`hide`), when the device is turned off or taken
   away, when its size or program changes, and when the daemon stops. A program that reads
   to the end of its input ends by itself; one that has not after three seconds is killed.
+- A wallpaper giving way to another does not end the program, whatever draws the two (a
+  scene, a video, a web page): it sees one stream of frames from the first wallpaper to the
+  last. While the new wallpaper loads, the device keeps the last frame of the old one; the
+  frames of the new one are then mixed with it for the `transition` setting's time, less of
+  the old with every frame. So what the program does when its input ends (a panel going back
+  to its own picture) happens when the wallpaper is taken off, not at every change.
 - The daemon never waits for the program. One frame at most waits to be written; when the
   program is slower than the device's rate, the frames in between are dropped and it gets
   the newest. A slow program cannot hold the monitors' wallpapers up.
@@ -75,9 +81,10 @@ ffmpeg -f rawvideo -pix_fmt rgb24 -s "${WEPAPER_WIDTH}x${WEPAPER_HEIGHT}" -r "$W
 ## What is different from a monitor
 
 - There is no pointer on a device: its wallpaper sees the pointer in the middle.
-- A wallpaper a renderer plugin draws (a web wallpaper) is drawn for a device by the plugin:
-  the daemon starts the device's program and hands its input to the plugin, which draws
-  without a surface anybody sees and writes the frames itself ([plugins.md](plugins.md)).
+- A wallpaper a renderer plugin draws (a web wallpaper) is drawn for a device by the plugin,
+  without a surface anybody sees ([plugins.md](plugins.md)). The plugin writes its frames to
+  the daemon, which hands whole frames on to the device's program: a plugin that goes in the
+  middle of a frame leaves nothing of it in the program's input.
   The page is laid out as large as a monitor would have it (the monitor's shape, at most
   Full HD), and the device gets the part of it the device's `fill`, `look/zoom` and shifts
   frame, as with a scene; the page is drawn only as finely as that part needs. A snapshot

@@ -129,7 +129,7 @@ impl Daemon {
             let running = self.devices.iter().find(|device| device.name == *name);
             if let Value::Object(map) = &mut node {
                 map.insert("running", Value::from(running.is_some_and(|device| device.running())));
-                map.insert("sent", Value::from(running.map_or(0, |device| device.sent)));
+                map.insert("sent", Value::from(running.map_or(0, |device| device.sent())));
                 map.insert("error", Value::from(running.and_then(|device| device.error.clone())));
             }
             devices.insert(name.clone(), node);
@@ -253,6 +253,10 @@ impl Daemon {
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
                     slot.wallpaper = None;
                     slot.renderer = None;
+                    slot.retiring = None;
+                    slot.arriving = None;
+                    slot.linger = false;
+                    slot.ghost = None;
                     slot.shown = Shown::default();
                     slot.error = None;
                     slot.stale = true;

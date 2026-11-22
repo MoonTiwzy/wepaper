@@ -50,6 +50,9 @@ pub struct Settings {
     pub video_max_width: u32,
     /// Textures larger than this on a side load from a smaller level; 0 for no limit.
     pub texture_max_side: u32,
+    /// How long a wallpaper takes to give way to the next, in seconds: the old one
+    /// fades into the new. 0 changes at once.
+    pub transition: f32,
 }
 
 impl Default for Settings {
@@ -65,6 +68,7 @@ impl Default for Settings {
             video_hardware: false,
             video_max_width: 0,
             texture_max_side: 0,
+            transition: 0.5,
         }
     }
 }
@@ -92,6 +96,7 @@ pub const KEYS: &[&str] = &[
     "video_hardware",
     "video_max_width",
     "texture_max_side",
+    "transition",
 ];
 
 impl Settings {
@@ -108,6 +113,7 @@ impl Settings {
             "video_hardware" => self.video_hardware,
             "video_max_width" => self.video_max_width,
             "texture_max_side" => self.texture_max_side,
+            "transition" => self.transition,
         }
     }
 
@@ -139,6 +145,7 @@ impl Settings {
             "video_hardware" => self.video_hardware = flag()?,
             "video_max_width" => self.video_max_width = number(0.0, 16384.0)? as u32,
             "texture_max_side" => self.texture_max_side = number(0.0, 16384.0)? as u32,
+            "transition" => self.transition = number(0.0, 10.0)? as f32,
             _ => return Err(format!("there is no setting \"{key}\" (settings: {})", KEYS.join(", "))),
         }
         Ok(())

@@ -156,7 +156,8 @@ is optional, and every key is also a node under `config/`:
   "audio_response": true,  // audio-reactive wallpapers hear what the system plays
   "video_hardware": false, // decode video on the GPU: less CPU, more video memory
   "video_max_width": 0,    // keep video frames no wider than this; 0 is the widest monitor
-  "texture_max_side": 0    // load textures no larger than this on a side; 0 for no limit
+  "texture_max_side": 0,   // load textures no larger than this on a side; 0 for no limit
+  "transition": 0.5        // seconds one wallpaper takes to fade into the next; 0 for at once
 }
 ```
 

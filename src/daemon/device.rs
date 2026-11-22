@@ -9,9 +9,18 @@
 //! The daemon's loop never waits for the program. Frames go through a thread that
 //! holds the one frame not yet written; a program slower than the device's rate
 //! simply gets fewer frames, always the newest.
+//!
+//! The program runs for as long as the device shows something. A wallpaper that
+//! gives way to another does not end it, whatever draws the two: the engine's
+//! frames and a renderer plugin's go to the same program, and between two
+//! wallpapers the device keeps the last frame of the first, then fades into the
+//! second. What the program does when its input ends (a panel going back to its
+//! own picture) therefore happens when the wallpaper is taken off, not at every
+//! change.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +30,7 @@ use std::time::{Duration, Instant};
 use wepaper_engine::gpu;
 use wepaper_json::{Map, Value, obj};
 
+use super::fade;
 use super::settings::{typed_flag, typed_number};
 
 /// Devices are numbered from here: far from the numbers a compositor gives its outputs.
@@ -170,23 +180,74 @@ pub fn rgb_of(rgba: &[u8]) -> Vec<u8> {
     rgb
 }
 
-/// The one frame waiting to be written, and whether there will be more.
+/// A change of wallpaper under way: the frames that come are mixed with what the
+/// device showed before it.
+struct Fade {
+    /// What the device showed when its wallpaper changed.
+    from: Vec<u8>,
+    lasts: Duration,
+    /// When the new wallpaper's first frame came. The fade runs from there, however
+    /// long the wallpaper took to draw it.
+    began: Option<Instant>,
+}
+
+/// What waits for a device's program: the one frame not yet written, and what the
+/// frames to come are faded from.
 #[derive(Default)]
 struct Parcel {
     frame: Option<Vec<u8>>,
-    closed: bool,
+    /// The frame the program was given last: what the device shows.
+    shown: Option<Vec<u8>>,
+    fade: Option<Fade>,
+    /// Frames the program was given since it was started.
+    sent: u64,
 }
 
+impl Parcel {
+    /// Takes the newest frame; one still waiting is dropped for it. While the
+    /// wallpaper changes, the frame is mixed with what the device showed before.
+    fn take(&mut self, mut frame: Vec<u8>, now: Instant) {
+        if let Some(fade) = &mut self.fade {
+            let began = *fade.began.get_or_insert(now);
+            let amount = fade::eased(now.duration_since(began), fade.lasts);
+            if amount >= 1.0 || fade.from.len() != frame.len() {
+                self.fade = None;
+            } else {
+                fade::mix(&mut frame, &fade.from, amount);
+            }
+        }
+        self.frame = Some(frame);
+    }
+}
+
+/// A device's post box. It is the device's, not a program's: whoever draws for the
+/// device puts frames in (the daemon's loop, or the thread that takes a plugin's),
+/// and the program that runs takes them out. So what draws can change, and the
+/// program need not: it sees one stream of frames from the first wallpaper to the
+/// last. A frame put in while no program runs waits for the next one.
 #[derive(Default)]
-struct Mailbox {
+struct Post {
     parcel: Mutex<Parcel>,
     wake: Condvar,
+}
+
+impl Post {
+    fn open(&self) -> std::sync::MutexGuard<'_, Parcel> {
+        self.parcel.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn put(&self, frame: Vec<u8>) {
+        self.open().take(frame, Instant::now());
+        self.wake.notify_all();
+    }
 }
 
 /// The running program and the thread that feeds it.
 struct Sink {
     child: Option<Child>,
-    mailbox: Arc<Mailbox>,
+    post: Arc<Post>,
+    /// Its thread is to stop: set with the post open, so that the thread sees it.
+    closed: Arc<AtomicBool>,
     /// The program stopped taking frames.
     broken: Arc<AtomicBool>,
     started: Instant,
@@ -225,20 +286,21 @@ fn reap(mut child: Child) {
 }
 
 impl Sink {
-    fn start(name: &str, spec: &Spec, socket: &Path) -> Result<Self, String> {
+    fn start(name: &str, spec: &Spec, socket: &Path, post: &Arc<Post>) -> Result<Self, String> {
         let mut child = spawn(name, spec, socket)?;
         let mut input = child.stdin.take().ok_or("the program has no standard input")?;
-        let mailbox = Arc::new(Mailbox::default());
+        let closed = Arc::new(AtomicBool::new(false));
         let broken = Arc::new(AtomicBool::new(false));
-        let (theirs, flag) = (mailbox.clone(), broken.clone());
+        let (theirs, stop, flag) = (post.clone(), closed.clone(), broken.clone());
+        post.open().sent = 0;
         std::thread::Builder::new()
             .name(format!("device {name}"))
             .spawn(move || {
                 loop {
                     let frame = {
-                        let mut parcel = theirs.parcel.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut parcel = theirs.open();
                         loop {
-                            if parcel.closed {
+                            if stop.load(Ordering::Relaxed) {
                                 return;
                             }
                             if let Some(frame) = parcel.frame.take() {
@@ -247,34 +309,36 @@ impl Sink {
                             parcel = theirs.wake.wait(parcel).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    if input.write_all(&frame).and_then(|()| input.flush()).is_err() {
+                    let written = input.write_all(&frame).and_then(|()| input.flush());
+                    let mut parcel = theirs.open();
+                    if written.is_err() {
+                        // The program is gone. The frame it did not take is the
+                        // next program's first, unless a newer one came meanwhile.
+                        parcel.frame.get_or_insert(frame);
                         flag.store(true, Ordering::Relaxed);
                         return;
                     }
+                    parcel.sent += 1;
+                    parcel.shown = Some(frame);
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { child: Some(child), mailbox, broken, started: Instant::now() })
-    }
-
-    /// Hands over the newest frame; one that was still waiting is dropped for it.
-    fn send(&self, frame: Vec<u8>) {
-        self.mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(frame);
-        self.mailbox.wake.notify_one();
+        Ok(Self { child: Some(child), post: post.clone(), closed, broken, started: Instant::now() })
     }
 
     fn alive(&mut self) -> bool {
         !self.broken.load(Ordering::Relaxed)
             && self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
-}
 
-impl Sink {
     /// Closes the program's input, so that one that reads to the end ends, and
     /// hands the program over to be seen off.
     fn close(&mut self) -> Option<Child> {
-        self.mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-        self.mailbox.wake.notify_one();
+        {
+            let _parcel = self.post.open();
+            self.closed.store(true, Ordering::Relaxed);
+        }
+        self.post.wake.notify_all();
         self.child.take()
     }
 }
@@ -284,6 +348,41 @@ impl Drop for Sink {
         if let Some(child) = self.close() {
             reap(child);
         }
+    }
+}
+
+/// A pipe: what is written to the second end is read from the first. Neither end
+/// is passed on to a program started later.
+fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut ends = [0 as libc::c_int; 2];
+    // SAFETY: `ends` is an array of two descriptors, which is what the call fills.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(format!("no pipe for a plugin's frames: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: the call succeeded, so both are open descriptors nobody else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
+}
+
+/// Takes a plugin's frames from `pipe`, whole ones of `size` bytes, and puts them
+/// in the device's post box, until the plugin is gone. What the plugin left of a
+/// frame when it went is no frame, and is not passed on: the program reads frames
+/// with nothing between them, and a part of one would shift every frame after it.
+/// Once `stopped` (set with the post open), what still comes is read and dropped,
+/// so that a plugin on its way out is not stopped mid-write.
+fn relay(pipe: OwnedFd, size: usize, post: &Post, stopped: &AtomicBool) {
+    let mut pipe = std::fs::File::from(pipe);
+    loop {
+        let mut frame = vec![0u8; size];
+        if pipe.read_exact(&mut frame).is_err() {
+            return;
+        }
+        let mut parcel = post.open();
+        if stopped.load(Ordering::Relaxed) {
+            continue;
+        }
+        parcel.take(frame, Instant::now());
+        drop(parcel);
+        post.wake.notify_all();
     }
 }
 
@@ -304,10 +403,12 @@ pub struct Device {
     pub spec: Spec,
     /// What its frames are read back from.
     pub frame: Option<gpu::Target>,
+    /// Where its frames wait for its program, whoever draws them.
+    post: Arc<Post>,
     sink: Option<Sink>,
-    /// Its program when a renderer plugin feeds it: the plugin writes the frames
-    /// straight to the program, and the daemon only keeps the program.
-    piped: Option<Child>,
+    /// A renderer plugin draws for the device: this stops the thread that takes
+    /// the plugin's frames.
+    relay: Option<Arc<AtomicBool>>,
     /// Programs that were told to end (their input closed) and may not have yet,
     /// each with when it is ended by force. The next one waits for them: two at
     /// once would both talk to the device.
@@ -316,8 +417,6 @@ pub struct Device {
     pub error: Option<String>,
     retry_at: Instant,
     backoff: Duration,
-    /// Frames handed to the program since it was started.
-    pub sent: u64,
 }
 
 impl Device {
@@ -327,13 +426,13 @@ impl Device {
             name,
             spec,
             frame: None,
+            post: Arc::new(Post::default()),
             sink: None,
-            piped: None,
+            relay: None,
             leaving: Vec::new(),
             error: None,
             retry_at: Instant::now(),
             backoff: Duration::from_secs(1),
-            sent: 0,
         }
     }
 
@@ -348,30 +447,27 @@ impl Device {
         self.frame.as_ref()
     }
 
-    /// Gives the program a frame, starting it when it does not run (and is not
-    /// being given a rest after dying).
+    /// Gives the program a frame the engine drew, starting it when it does not run.
     pub fn send(&mut self, rgb: Vec<u8>, socket: &Path) {
-        if self.sink.is_none() {
-            // Not while the program before it is still going, or resting after dying.
-            if !self.left() || Instant::now() < self.retry_at {
-                return;
-            }
-            match Sink::start(&self.name, &self.spec, socket) {
-                Ok(sink) => {
-                    log::info!("{}: frames go to `{}`", self.name, self.spec.exec);
-                    self.sink = Some(sink);
-                    self.sent = 0;
-                    self.error = None;
-                }
-                Err(why) => {
-                    self.failed(why);
-                    return;
-                }
-            }
+        self.run(socket);
+        self.post.put(rgb);
+    }
+
+    /// Starts the program when it does not run and is not being given a rest
+    /// after dying. It runs for as long as the device shows something: a new
+    /// wallpaper, whatever draws it, goes to the same program.
+    pub fn run(&mut self, socket: &Path) {
+        // Not while the program before it is still going, or resting after dying.
+        if self.sink.is_some() || !self.left() || Instant::now() < self.retry_at {
+            return;
         }
-        if let Some(sink) = &self.sink {
-            sink.send(rgb);
-            self.sent += 1;
+        match Sink::start(&self.name, &self.spec, socket, &self.post) {
+            Ok(sink) => {
+                log::info!("{}: frames go to `{}`", self.name, self.spec.exec);
+                self.sink = Some(sink);
+                self.error = None;
+            }
+            Err(why) => self.failed(why),
         }
     }
 
@@ -382,30 +478,47 @@ impl Device {
         self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
     }
 
-    /// Starts the program for a renderer plugin to feed, and returns the program's
-    /// input: the plugin gets it, writes the frames there itself, and when the plugin
-    /// goes the program sees its input end.
-    pub fn pipe(&mut self, socket: &Path) -> Result<std::os::fd::OwnedFd, String> {
-        self.stop();
-        // The one program this waits for: the plugin needs its pipe now. A program
-        // ends at once when its input does; one that does not is ended in three seconds.
-        while !self.left() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut child = spawn(&self.name, &self.spec, socket)?;
-        let input = child.stdin.take().ok_or("the program has no standard input")?;
-        log::info!("{}: a plugin's frames go to `{}`", self.name, self.spec.exec);
-        self.piped = Some(child);
-        self.sent = 0;
-        Ok(input.into())
+    /// A renderer plugin is to draw for the device. Returns where the plugin
+    /// writes its frames: they come to the daemon, which passes whole frames on to
+    /// the device's program. The program is the one that ran before, or is started
+    /// by [`Device::run`]; a plugin that goes takes nothing of it along.
+    pub fn feed(&mut self) -> Result<OwnedFd, String> {
+        self.unfeed();
+        let (from, to) = pipe()?;
+        let size = self.spec.size.0 as usize * self.spec.size.1 as usize * 3;
+        // A frame at a time through the pipe where the system lets it be that
+        // large: fewer turns between the plugin and the thread here.
+        // SAFETY: sets the size of a pipe this process owns; a refusal changes nothing.
+        unsafe { libc::fcntl(to.as_raw_fd(), libc::F_SETPIPE_SZ, size.min(1 << 20) as libc::c_int) };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (post, flag) = (self.post.clone(), stopped.clone());
+        std::thread::Builder::new()
+            .name(format!("device {} plugin", self.name))
+            .spawn(move || relay(from, size, &post, &flag))
+            .map_err(|e| e.to_string())?;
+        self.relay = Some(stopped);
+        Ok(to)
     }
 
-    /// Lets go of a program a plugin fed: the wallpaper is the engine's own again.
-    /// (The plugin is gone by now, and the program with its input at an end.)
-    pub fn unpipe(&mut self) {
-        if let Some(child) = self.piped.take() {
-            self.retire(child);
+    /// The plugin that drew for the device does no more: nothing of what it still
+    /// writes reaches the program.
+    pub fn unfeed(&mut self) {
+        if let Some(stopped) = self.relay.take() {
+            let _parcel = self.post.open();
+            stopped.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// The device's wallpaper changed. The frames of the new one are mixed with
+    /// what the device shows now, less of it with every frame, for `lasts` from
+    /// the new wallpaper's first frame. Until that frame the device keeps what it
+    /// shows; with nothing shown, or no time to take (a device that stands still
+    /// gets one frame of its new wallpaper, and that is to be all of it), the new
+    /// one simply starts.
+    pub fn turn(&mut self, lasts: Duration) {
+        let mut parcel = self.post.open();
+        let from = parcel.frame.clone().or_else(|| parcel.shown.clone());
+        parcel.fade = from.filter(|_| !lasts.is_zero()).map(|from| Fade { from, lasts, began: None });
     }
 
     /// A program whose input was closed: it has three seconds to end.
@@ -427,34 +540,35 @@ impl Device {
         self.leaving.is_empty()
     }
 
-    /// Stops the program: nothing is shown on the device, or it changed.
+    /// Stops the program: nothing is shown on the device, or the device changed.
+    /// What it showed is forgotten with it.
     pub fn stop(&mut self) {
-        self.unpipe();
+        self.unfeed();
         if let Some(mut sink) = self.sink.take() {
             log::info!("{}: its program is stopped", self.name);
             if let Some(child) = sink.close() {
                 self.retire(child);
             }
         }
+        *self.post.open() = Parcel::default();
         self.error = None;
         self.backoff = Duration::from_secs(1);
         self.retry_at = Instant::now();
     }
 
     pub fn running(&self) -> bool {
-        self.sink.is_some() || self.piped.is_some()
+        self.sink.is_some()
+    }
+
+    /// Frames the program was given since it was started.
+    pub fn sent(&self) -> u64 {
+        self.post.open().sent
     }
 
     /// Notices a program that went on its own: it is started again with the next
     /// frame, at once after a long run and after a growing pause when it keeps dying.
     pub fn upkeep(&mut self) {
         self.left();
-        // A program a plugin feeds that went: the plugin finds its frames unread
-        // and goes too, which the daemon says for the output.
-        if self.piped.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
-            self.piped = None;
-            self.error = Some(format!("`{}` stopped taking frames", self.spec.exec));
-        }
         let Some(sink) = &mut self.sink else { return };
         if sink.alive() {
             return;
@@ -568,6 +682,14 @@ mod tests {
         let mut device = Device::new(FIRST_ID, "panel".to_owned(), spec);
         device.send(b"abcdef".to_vec(), Path::new("/nowhere"));
         assert!(device.running() && device.error.is_none());
+        let sent = |device: &Device, count: u64| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while device.sent() < count && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            device.sent() == count
+        };
+        assert!(sent(&device, 1));
         let wait = |want: &str| {
             let limit = Instant::now() + Duration::from_secs(5);
             while Instant::now() < limit {
@@ -581,6 +703,7 @@ mod tests {
         assert!(wait("panel 2 1 abcdef"), "{:?}", std::fs::read_to_string(&out));
         device.send(b"ghijkl".to_vec(), Path::new("/nowhere"));
         assert!(wait("panel 2 1 abcdefghijkl"));
+        assert!(sent(&device, 2));
         device.upkeep();
         assert!(device.running(), "a program that runs is left alone");
         device.stop();
@@ -601,6 +724,117 @@ mod tests {
         assert!(!device.running() && device.error.is_some());
         device.send(vec![0; 3], Path::new("/nowhere"));
         assert!(!device.running(), "it is given a rest before the next try");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A device whose program writes what it reads to a file, and the file.
+    fn recorded(name: &str) -> (Device, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wepaper-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("frames");
+        let exec = format!("echo start >> '{0}.runs'; cat >> '{0}'", out.display());
+        let device =
+            Device::new(FIRST_ID, name.to_owned(), Spec { size: (2, 1), fps: 30, exec, enabled: true });
+        (device, dir, out)
+    }
+
+    fn reads(file: &Path, want: &[u8]) -> bool {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < limit {
+            if std::fs::read(file).is_ok_and(|bytes| bytes == want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn write(to: &OwnedFd, bytes: &[u8]) {
+        let mut pipe = std::fs::File::from(to.try_clone().unwrap());
+        pipe.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn one_program_takes_the_frames_of_the_engine_and_of_plugins_alike() {
+        let (mut device, dir, out) = recorded("turns");
+        let nowhere = Path::new("/nowhere");
+        // The engine draws, then a plugin, then another, then the engine again.
+        device.send(b"abcdef".to_vec(), nowhere);
+        assert!(reads(&out, b"abcdef"));
+        let first = device.feed().unwrap();
+        device.run(nowhere);
+        write(&first, b"ghijkl");
+        assert!(reads(&out, b"abcdefghijkl"));
+        // The plugin goes in the middle of a frame: what it left is no frame.
+        write(&first, b"mno");
+        drop(first);
+        let second = device.feed().unwrap();
+        write(&second, b"pqrstu");
+        assert!(reads(&out, b"abcdefghijklpqrstu"), "{:?}", std::fs::read(&out));
+        drop(second);
+        device.unfeed();
+        device.send(b"vwxyz.".to_vec(), nowhere);
+        assert!(reads(&out, b"abcdefghijklpqrstuvwxyz."));
+        assert!(device.running());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("frames.runs")).unwrap(),
+            "start\n",
+            "the program was started once and never again"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_of_a_plugin_that_was_let_go_reaches_the_program() {
+        let (mut device, dir, out) = recorded("late");
+        let nowhere = Path::new("/nowhere");
+        let plugin = device.feed().unwrap();
+        device.run(nowhere);
+        write(&plugin, b"abcdef");
+        assert!(reads(&out, b"abcdef"));
+        // Let go of while it still writes: its frames are read and dropped.
+        device.unfeed();
+        write(&plugin, b"ghijkl");
+        write(&plugin, b"mnopqr");
+        device.send(b"stuvwx".to_vec(), nowhere);
+        assert!(reads(&out, b"abcdefstuvwx"), "{:?}", std::fs::read(&out));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_wallpaper_fades_in_from_what_the_device_showed() {
+        let mut parcel = Parcel { shown: Some(vec![0, 0, 0, 200, 200, 200]), ..Parcel::default() };
+        let began = Instant::now();
+        let lasts = Duration::from_millis(400);
+        parcel.fade = Some(Fade { from: parcel.shown.clone().unwrap(), lasts, began: None });
+        // The first frame of the new wallpaper starts the change: it is still the old picture.
+        parcel.take(vec![100; 6], began);
+        assert_eq!(parcel.frame.as_deref(), Some(&[0, 0, 0, 200, 200, 200][..]));
+        // Half way, half of each.
+        parcel.take(vec![100; 6], began + lasts / 2);
+        assert_eq!(parcel.frame.as_deref(), Some(&[50, 50, 50, 150, 150, 150][..]));
+        // At the end the new wallpaper alone, and nothing is mixed any more.
+        parcel.take(vec![100; 6], began + lasts);
+        assert_eq!(parcel.frame.as_deref(), Some(&[100; 6][..]));
+        assert!(parcel.fade.is_none());
+        // A device of another size since: the old picture is not mixed in.
+        parcel.fade = Some(Fade { from: vec![0; 3], lasts, began: None });
+        parcel.take(vec![100; 6], began);
+        assert_eq!(parcel.frame.as_deref(), Some(&[100; 6][..]));
+    }
+
+    #[test]
+    fn a_device_that_showed_nothing_or_stands_still_does_not_fade() {
+        let (mut device, dir, _) = recorded("still");
+        device.turn(Duration::from_millis(400));
+        assert!(device.post.open().fade.is_none(), "nothing was shown: nothing to fade from");
+        device.post.open().shown = Some(vec![1; 6]);
+        device.turn(Duration::ZERO);
+        assert!(device.post.open().fade.is_none(), "no time to take");
+        device.turn(Duration::from_millis(400));
+        assert!(device.post.open().fade.is_some());
+        device.stop();
+        assert!(device.post.open().shown.is_none(), "what a stopped device showed is forgotten");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

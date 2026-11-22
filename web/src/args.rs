@@ -20,6 +20,8 @@ usage: wepaper-web --dir <wallpaper folder> --output <output name> [options]
   --fps <n>                cap the frame rate (default: no cap)
   --volume <0..100>        loudness (default: 100)
   --muted                  start silent
+  --fade <seconds>         how long the page takes to come into view once it has loaded,
+                           over what was on the output before (default: 0.5; 0: at once)
   --property <name=json>   a user property's value; may be repeated
   --passthrough            the page gets no pointer input
   --frames <WxH>           for a device: no surface anybody sees; the page is drawn at
@@ -51,6 +53,8 @@ pub struct Args {
     pub volume: u8,
     /// Whether the page starts silent.
     pub muted: bool,
+    /// How long the loaded page takes to come into view, in seconds.
+    pub fade: f32,
     /// User property values that override the wallpaper's own, in the order given.
     pub properties: Vec<(String, Value)>,
     /// Whether pointer input goes past the page.
@@ -78,6 +82,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
     let mut fps = None;
     let mut volume = 100;
     let mut muted = false;
+    let mut fade = 0.5;
     let mut overrides = Vec::new();
     let mut passthrough = false;
     let mut frames = None;
@@ -112,6 +117,13 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
                 };
             }
             Long("muted") => muted = true,
+            Long("fade") => {
+                let value = text(&mut parser, "--fade")?;
+                fade = match value.parse::<f32>() {
+                    Ok(seconds) if (0.0..=10.0).contains(&seconds) => seconds,
+                    _ => return Err(format!("--fade wants 0 to 10 seconds, not \"{value}\"")),
+                };
+            }
             Long("property") => {
                 overrides.push(properties::parse_override(&text(&mut parser, "--property")?)?)
             }
@@ -156,6 +168,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
         fps,
         volume,
         muted,
+        fade,
         properties: overrides,
         passthrough,
         frames,
@@ -197,6 +210,7 @@ mod tests {
                 fps: None,
                 volume: 100,
                 muted: false,
+                fade: 0.5,
                 properties: Vec::new(),
                 passthrough: false,
                 frames: None,
@@ -222,6 +236,8 @@ mod tests {
             "--volume",
             "40",
             "--muted",
+            "--fade",
+            "0.25",
             "--passthrough",
         ]);
         assert_eq!(args.file, "HackerConsole.html");
@@ -231,6 +247,7 @@ mod tests {
         assert_eq!(args.fps, Some(30));
         assert_eq!(args.volume, 40);
         assert!(args.muted);
+        assert_eq!(args.fade, 0.25);
         assert!(args.passthrough);
     }
 
@@ -288,6 +305,8 @@ mod tests {
             &["--dir", "/w", "--output", "DP-1", "--fps", "-1"],
             &["--dir", "/w", "--output", "DP-1", "--volume", "101"],
             &["--dir", "/w", "--output", "DP-1", "--volume", "loud"],
+            &["--dir", "/w", "--output", "DP-1", "--fade", "-1"],
+            &["--dir", "/w", "--output", "DP-1", "--fade", "slow"],
             &["--dir", "/w", "--output", "DP-1", "--property", "novalue"],
             &["--dir", "/w", "--output", "DP-1", "--output"],
             &["--dir", "/w", "--output", ""],

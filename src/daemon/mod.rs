@@ -6,6 +6,7 @@
 
 mod control;
 mod device;
+mod fade;
 mod look;
 mod plugins;
 mod server;
@@ -47,6 +48,16 @@ Devices (outputs that are not screens) are described in the config file and unde
 `devices/` in the control tree: see docs/devices.md.
 ";
 
+/// How long a plugin's page is waited for to come into view before what was there
+/// before it is let go of anyway.
+const PAGE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long after a wallpaper's first frame went to the compositor the plugin whose
+/// page was there before is let go: the frame is on the monitor by then. Not the
+/// compositor's request for the next frame: a surface under the plugin's page is
+/// asked for none while the page covers it.
+const PAGE_OUTLASTS: Duration = Duration::from_millis(120);
+
 /// Set by SIGINT and SIGTERM.
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -84,6 +95,19 @@ struct Slot {
     loads: u64,
     /// Where the frame is drawn before output shaders run over it.
     staging: Option<gpu::Target>,
+    /// The wallpaper changed: what the monitor showed before, fading from over the new one.
+    ghost: Option<fade::Ghost>,
+    /// The plugin that drew here before, kept until what comes after it is in view:
+    /// a monitor is never left with nothing on it between two wallpapers.
+    retiring: Option<plugins::Renderer>,
+    /// When the wallpaper that follows a retiring plugin handed the compositor its
+    /// first frame.
+    handed: Option<Instant>,
+    /// A plugin's page is on its way into view: until when it is waited for.
+    arriving: Option<Instant>,
+    /// The daemon's own surface keeps the last frame of the wallpaper before, under
+    /// the page that is on its way.
+    linger: bool,
     /// Frames drawn in the current second, and the count of the last full one.
     frames: (Instant, u32, u32),
 }
@@ -107,6 +131,11 @@ impl Slot {
             stage: None,
             loads: 0,
             staging: None,
+            ghost: None,
+            retiring: None,
+            handed: None,
+            arriving: None,
+            linger: false,
             frames: (now, 0, 0),
         }
     }
@@ -153,6 +182,8 @@ struct Daemon {
     shaders: Vec<(String, wepaper_engine::post::PostPass)>,
     /// The pass that gives an output its look, when the look is not plain.
     look_pass: Option<wepaper_engine::post::PostPass>,
+    /// The pass that lays a wallpaper's last picture over the wallpaper after it.
+    fade_pass: Option<wepaper_engine::post::PostPass>,
     /// What ends the daemon when its loop cannot.
     watch: watch::Watch,
     quit: bool,
@@ -270,6 +301,9 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
         look_pass: wepaper_engine::post::PostPass::compile(context_gl, look::SHADER)
             .inspect_err(|why| log::warn!("looks: {why}"))
             .ok(),
+        fade_pass: wepaper_engine::post::PostPass::compile(context_gl, fade::SHADER)
+            .inspect_err(|why| log::warn!("wallpapers change at once: {why}"))
+            .ok(),
         watch: watch::Watch::start(&STOP),
         quit: false,
     };
@@ -292,11 +326,58 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
     daemon.slots.clear();
     daemon.devices.clear();
     daemon.display.heads.clear();
-    let Daemon { engine, shaders, context, .. } = daemon;
-    drop(shaders);
+    let Daemon { engine, shaders, look_pass, fade_pass, context, .. } = daemon;
+    drop((shaders, look_pass, fade_pass));
     drop(engine);
     drop(context);
     result
+}
+
+/// Draws a slot's wallpaper for `input` into `to` (`None`: the current surface) of
+/// `size`, through the output's look and the output shaders. Returns whether
+/// anything was drawn: a video without a new frame draws nothing unless `force`d.
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    engine: &mut Engine,
+    look_pass: &mut Option<wepaper_engine::post::PostPass>,
+    shaders: &[(String, wepaper_engine::post::PostPass)],
+    slot: &mut Slot,
+    input: &FrameInput,
+    to: Option<glow::Framebuffer>,
+    size: (u32, u32),
+    force: bool,
+) -> bool {
+    let Some(wallpaper) = slot.wallpaper.as_mut() else { return false };
+    let look = slot.shown.look;
+    if let Some(pass) = look_pass {
+        pass.enabled = !look.plain_picture();
+        look.apply(pass);
+    }
+    let shaded =
+        shaders.iter().any(|(_, pass)| pass.enabled) || look_pass.as_ref().is_some_and(|pass| pass.enabled);
+    if shaded {
+        // The frame goes into a buffer first, then through the output shaders to where it is wanted.
+        if slot.staging.as_ref().is_none_or(|t| (t.width(), t.height()) != size) {
+            slot.staging = gpu::Target::new(engine.gl(), size.0, size.1, gpu::TextureFormat::Rgba8)
+                .inspect_err(|e| log::warn!("{e}"))
+                .ok();
+        }
+    } else {
+        slot.staging = None;
+    }
+    match &slot.staging {
+        Some(staging) => {
+            let drew = wallpaper.draw(engine, input, Some(staging.framebuffer()), size, force);
+            if drew {
+                // The look first: output shaders work on what the output shows.
+                let passes: Vec<&wepaper_engine::post::PostPass> =
+                    look_pass.iter().chain(shaders.iter().map(|(_, pass)| pass)).collect();
+                engine.post(&passes, staging, to, size, slot.clock as f32);
+            }
+            drew
+        }
+        None => wallpaper.draw(engine, input, to, size, force),
+    }
 }
 
 unsafe extern "C" {
@@ -580,12 +661,12 @@ impl Daemon {
             // size and rate, and writes the frames to the device's program itself.
             let frames = match self.devices.iter_mut().find(|device| device.id == id) {
                 Some(device) => {
-                    // The plugin that drew here before goes first: while it holds the
-                    // pipe, the program it fed does not see its input end.
+                    // The plugin that drew here before goes first: the device has
+                    // one wallpaper, and the frames of the old one end with it.
                     if let Some(slot) = self.slots.get_mut(&id) {
                         slot.renderer = None;
                     }
-                    let pipe = device.pipe(&self.socket).inspect_err(|why| {
+                    let pipe = device.feed().inspect_err(|why| {
                         if let Some(slot) = self.slots.get_mut(&id) {
                             slot.error = Some(why.clone());
                         }
@@ -611,6 +692,9 @@ impl Daemon {
                             wayland::NAMESPACE,
                             "--fps",
                             &self.settings.fps.to_string(),
+                            // The page comes into view over what the monitor shows now.
+                            "--fade",
+                            &format!("{:.3}", self.settings.transition),
                         ]
                         .map(str::to_owned),
                     );
@@ -631,6 +715,7 @@ impl Daemon {
         } else {
             self.engine.load(folder, viewport, properties).map(Ok).map_err(|e| e.to_string())
         };
+        let transition = Duration::from_secs_f32(self.settings.transition);
         let Some(slot) = self.slots.get_mut(&id) else { return Err("the output is gone".to_owned()) };
         match loaded {
             Ok(made) => {
@@ -651,32 +736,110 @@ impl Daemon {
                         wallpaper.set_rate(slot.shown.look.rate);
                         wallpaper.set_frame(slot.shown.look.frame());
                         wallpaper.set_paused(slot.paused);
+                        // A monitor's wallpaper gives way to this one: its last
+                        // picture is kept, to fade from over the new one.
+                        let head = self.display.heads.iter().find(|head| head.id == id);
+                        let sheet = head
+                            .and_then(|head| head.sheet.as_ref())
+                            .filter(|sheet| sheet.egl.is_some() && !sheet.resized);
+                        if let (Some(head), Some(sheet)) = (head, sheet)
+                            && !transition.is_zero()
+                            && !slot.paused
+                            && slot.wallpaper.is_some()
+                            && self.context.make_current(None).is_ok()
+                        {
+                            let size = sheet.pixels();
+                            let input = FrameInput {
+                                time: slot.clock,
+                                pointer: head.pointer,
+                                pointer_down: head.pointer_down,
+                                daytime: control::daytime(),
+                            };
+                            let picture =
+                                gpu::Target::new(self.engine.gl(), size.0, size.1, gpu::TextureFormat::Rgba8)
+                                    .inspect_err(|e| log::warn!("{name}: {e}"))
+                                    .ok();
+                            let to = picture.as_ref().map(gpu::Target::framebuffer);
+                            let drew = to.is_some()
+                                && paint(
+                                    &mut self.engine,
+                                    &mut self.look_pass,
+                                    &self.shaders,
+                                    slot,
+                                    &input,
+                                    to,
+                                    size,
+                                    true,
+                                );
+                            // A change that was still under way: what showed was the
+                            // wallpaper before that one too, as much as was left of it.
+                            if let (true, Some(before), Some(pass)) =
+                                (drew, &mut slot.ghost, &mut self.fade_pass)
+                                && (before.picture.width(), before.picture.height()) == size
+                                && let Some(left) = before.left(Instant::now())
+                            {
+                                pass.set("u_Amount", left);
+                                self.engine.lay_over(pass, &before.picture, to, size);
+                            }
+                            slot.ghost = picture.filter(|_| drew).map(|picture| fade::Ghost {
+                                picture,
+                                lasts: transition,
+                                began: None,
+                            });
+                        } else {
+                            slot.ghost = None;
+                        }
                         slot.wallpaper = Some(wallpaper);
-                        slot.renderer = None;
-                        // A device a plugin drew for: its program ends with the plugin,
-                        // and the engine's frames start one anew.
-                        if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
-                            device.unpipe();
+                        slot.arriving = None;
+                        slot.linger = false;
+                        match self.devices.iter_mut().find(|device| device.id == id) {
+                            // A device keeps its program and what it shows: the engine's
+                            // frames follow those of the wallpaper before, a plugin's
+                            // too (nothing of the plugin's comes any more).
+                            Some(device) => {
+                                slot.renderer = None;
+                                device.unfeed();
+                                device.turn(if slot.paused { Duration::ZERO } else { transition });
+                            }
+                            // A monitor keeps the plugin's page until the first frame
+                            // of this wallpaper is on it.
+                            None => {
+                                if let Some(mut plugin) = slot.renderer.take() {
+                                    plugin.send(&wepaper_json::obj! { "cmd" => "mute", "value" => true });
+                                    slot.retiring = Some(plugin);
+                                    slot.handed = None;
+                                }
+                            }
                         }
                     }
                     Err(mut renderer) => {
                         if slot.paused {
                             renderer.send(&wepaper_json::obj! { "cmd" => "pause" });
                         }
-                        // A device's plugin cuts its frames from the page itself.
-                        if self.devices.iter().any(|device| device.id == id) {
+                        // A device's plugin cuts its frames from the page itself. The
+                        // device keeps what it shows until the page's first frame.
+                        if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
                             renderer.send(
                                 &slot.shown.look.plugin_frame(slot.shown.fill.unwrap_or(self.settings.fill)),
                             );
+                            device.turn(if slot.paused { Duration::ZERO } else { transition });
                         }
                         slot.stage = None;
-                        slot.wallpaper = None;
-                        slot.renderer = Some(renderer);
-                        // Our own surface goes blank under the plugin's: a new one has nothing on it.
-                        if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
-                            head.sheet = None;
+                        slot.ghost = None;
+                        // What the monitor shows stays until the page is in view: the
+                        // last frame on our own surface, or the page of the plugin
+                        // before. The page tells when it is (`draw_due` hears it).
+                        let drawn = slot.wallpaper.take().is_some();
+                        if let Some(mut before) = slot.renderer.replace(renderer)
+                            && self.display.heads.iter().any(|head| head.id == id)
+                        {
+                            before.send(&wepaper_json::obj! { "cmd" => "mute", "value" => true });
+                            slot.retiring = Some(before);
                         }
-                        self.display.cover(id, self.settings.layer, self.settings.passthrough);
+                        if self.display.heads.iter().any(|head| head.id == id) {
+                            slot.linger |= drawn;
+                            slot.arriving = Some(Instant::now() + PAGE_PATIENCE);
+                        }
                     }
                 }
                 // What the old wallpaper held alone is freed now, not at the next load.
@@ -709,6 +872,39 @@ impl Daemon {
         let interval =
             (self.settings.fps > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(self.settings.fps)));
         let mut wake: Option<Instant> = None;
+        // A plugin's page that is in view now (or was waited for long enough): what
+        // was kept under it goes, the frame on our own surface and the plugin before.
+        let mut arrived: Vec<u32> = Vec::new();
+        for (id, slot) in &mut self.slots {
+            // The other way round: the engine's wallpaper is on the monitor, and the
+            // plugin whose page was there goes.
+            if let (Some(_), Some(handed)) = (&slot.retiring, slot.handed) {
+                let leaves = handed + PAGE_OUTLASTS;
+                if now >= leaves {
+                    slot.retiring = None;
+                    slot.handed = None;
+                } else {
+                    wake = Some(wake.map_or(leaves, |at| at.min(leaves)));
+                }
+            }
+            let Some(until) = slot.arriving else { continue };
+            if now >= until || slot.renderer.as_mut().is_none_or(plugins::Renderer::ready) {
+                arrived.push(*id);
+            }
+        }
+        for id in arrived {
+            let Some(slot) = self.slots.get_mut(&id) else { continue };
+            slot.arriving = None;
+            slot.retiring = None;
+            if std::mem::take(&mut slot.linger) && slot.wallpaper.is_none() {
+                // A new surface has nothing on it: what is under the wallpaper shows
+                // through a page that is not all there.
+                if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
+                    head.sheet = None;
+                }
+                self.display.cover(id, self.settings.layer, self.settings.passthrough);
+            }
+        }
         // Somebody listens to the system's sound only while a playing wallpaper reads the spectrum.
         let listen = self.settings.audio_response
             && self
@@ -758,6 +954,12 @@ impl Daemon {
                     let _ = std::fs::remove_file(file);
                 }
             }
+            // What the plugins wrote is read, so that none waits on a full pipe.
+            for slot in self.slots.values_mut() {
+                for plugin in slot.renderer.iter_mut().chain(slot.retiring.iter_mut()) {
+                    plugin.ready();
+                }
+            }
             // A renderer plugin that died leaves its output empty, and says so.
             for slot in self.slots.values_mut() {
                 if slot.renderer.as_mut().is_some_and(|renderer| !renderer.alive()) {
@@ -775,9 +977,15 @@ impl Daemon {
                 continue;
             };
             let Some(slot) = self.slots.get_mut(&id) else { continue };
-            let Some(wallpaper) = slot.wallpaper.as_mut() else { continue };
-            if slot.paused && !slot.stale {
+            if slot.wallpaper.is_none() {
                 continue;
+            }
+            if slot.paused {
+                // A frozen monitor shows its new wallpaper at once.
+                slot.ghost = None;
+                if !slot.stale {
+                    continue;
+                }
             }
             if sheet.frame_pending && !slot.stale {
                 continue;
@@ -813,45 +1021,23 @@ impl Daemon {
                 daytime: control::daytime(),
             };
             let size = sheet.pixels();
-            let look = slot.shown.look;
-            if let Some(pass) = &mut self.look_pass {
-                pass.enabled = !look.plain_picture();
-                look.apply(pass);
-            }
-            let shaded = self.shaders.iter().any(|(_, pass)| pass.enabled)
-                || self.look_pass.as_ref().is_some_and(|pass| pass.enabled);
-            if shaded {
-                // The frame goes into a buffer first, then through the output shaders onto the surface.
-                if slot.staging.as_ref().is_none_or(|t| (t.width(), t.height()) != size) {
-                    slot.staging =
-                        gpu::Target::new(self.engine.gl(), size.0, size.1, gpu::TextureFormat::Rgba8)
-                            .inspect_err(|e| log::warn!("{e}"))
-                            .ok();
-                }
-            } else {
-                slot.staging = None;
-            }
-            let drew = match &slot.staging {
-                Some(staging) => {
-                    let drew = wallpaper.draw(
-                        &mut self.engine,
-                        &input,
-                        Some(staging.framebuffer()),
-                        size,
-                        slot.stale,
-                    );
-                    if drew {
-                        // The look first: output shaders work on what the output shows.
-                        let passes: Vec<&wepaper_engine::post::PostPass> =
-                            self.look_pass.iter().chain(self.shaders.iter().map(|(_, pass)| pass)).collect();
-                        self.engine.post(&passes, staging, None, size, slot.clock as f32);
-                    }
-                    drew
-                }
-                None => wallpaper.draw(&mut self.engine, &input, None, size, slot.stale),
-            };
+            // While the wallpaper before fades from over this one, every frame is
+            // drawn anew, also a video's that has no new one.
+            let force = slot.stale || slot.ghost.is_some();
+            let drew =
+                paint(&mut self.engine, &mut self.look_pass, &self.shaders, slot, &input, None, size, force);
             if !drew {
                 continue; // A video without a new frame: what is on screen stands.
+            }
+            if let Some(ghost) = &mut slot.ghost {
+                let fits = (ghost.picture.width(), ghost.picture.height()) == size;
+                match (ghost.left(now).filter(|_| fits), &mut self.fade_pass) {
+                    (Some(left), Some(pass)) => {
+                        pass.set("u_Amount", left);
+                        self.engine.lay_over(pass, &ghost.picture, None, size);
+                    }
+                    _ => slot.ghost = None,
+                }
             }
             if log::log_enabled!(log::Level::Trace) {
                 use glow::HasContext;
@@ -905,6 +1091,14 @@ impl Daemon {
             {
                 log::warn!("{error}");
             }
+            // The frame is with the compositor: a plugin that drew here before
+            // leaves a moment from now.
+            if let Some(slot) = self.slots.get_mut(&id)
+                && slot.retiring.is_some()
+                && slot.handed.is_none()
+            {
+                slot.handed = Some(Instant::now());
+            }
             // Where the driver's library keeps a buffer release for every frame shown, a
             // surface that has shown its share gives way to a new one: the releases go
             // with it. The buffers are sized again before the next frame is drawn.
@@ -931,7 +1125,14 @@ impl Daemon {
             let device = &mut self.devices[index];
             let (id, size) = (device.id, device.spec.size);
             let Some(slot) = self.slots.get_mut(&id) else { continue };
-            let Some(wallpaper) = slot.wallpaper.as_mut() else { continue };
+            if slot.wallpaper.is_none() {
+                // A plugin draws for the device: its frames come by themselves, and
+                // the program they go to is kept running here.
+                if slot.renderer.is_some() {
+                    device.run(&self.socket);
+                }
+                continue;
+            }
             if !device::due(slot.paused, slot.stale, now, slot.due) {
                 if !slot.paused || slot.stale {
                     wake = Some(wake.map_or(slot.due, |at| at.min(slot.due)));
@@ -955,48 +1156,11 @@ impl Daemon {
                 pointer_down: false,
                 daytime: control::daytime(),
             };
-            let look = slot.shown.look;
-            if let Some(pass) = &mut self.look_pass {
-                pass.enabled = !look.plain_picture();
-                look.apply(pass);
-            }
-            let shaded = self.shaders.iter().any(|(_, pass)| pass.enabled)
-                || self.look_pass.as_ref().is_some_and(|pass| pass.enabled);
-            if shaded {
-                if slot.staging.as_ref().is_none_or(|t| (t.width(), t.height()) != size) {
-                    slot.staging =
-                        gpu::Target::new(self.engine.gl(), size.0, size.1, gpu::TextureFormat::Rgba8)
-                            .inspect_err(|e| log::warn!("{e}"))
-                            .ok();
-                }
-            } else {
-                slot.staging = None;
-            }
             let Some(frame) = device.target(self.engine.gl()) else { continue };
-            let drew = match &slot.staging {
-                Some(staging) => {
-                    let drew = wallpaper.draw(
-                        &mut self.engine,
-                        &input,
-                        Some(staging.framebuffer()),
-                        size,
-                        slot.stale,
-                    );
-                    if drew {
-                        let passes: Vec<&wepaper_engine::post::PostPass> =
-                            self.look_pass.iter().chain(self.shaders.iter().map(|(_, pass)| pass)).collect();
-                        self.engine.post(
-                            &passes,
-                            staging,
-                            Some(frame.framebuffer()),
-                            size,
-                            slot.clock as f32,
-                        );
-                    }
-                    drew
-                }
-                None => wallpaper.draw(&mut self.engine, &input, Some(frame.framebuffer()), size, slot.stale),
-            };
+            let to = Some(frame.framebuffer());
+            let stale = slot.stale;
+            let drew =
+                paint(&mut self.engine, &mut self.look_pass, &self.shaders, slot, &input, to, size, stale);
             if !drew {
                 continue; // A video without a new frame: the device keeps the one it has.
             }

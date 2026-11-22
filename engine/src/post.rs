@@ -91,26 +91,45 @@ impl Engine {
             let input = if last { held.last() } else { held.len().checked_sub(2).and_then(|i| held.get(i)) }
                 .map_or(&frame.texture, |t| &t.texture);
             self.gl.set_blend(Blend::None);
-            pass.program.bind();
-            self.gl.bind_texture(0, input.raw());
-            for uniform in &pass.program.uniforms {
-                match uniform.name.as_str() {
-                    "u_Frame" => pass.program.set_sampler(uniform, 0),
-                    "u_Resolution" => {
-                        pass.program.set(uniform, &[frame.width() as f32, frame.height() as f32])
-                    }
-                    "u_Time" => pass.program.set(uniform, &[time]),
-                    name => {
-                        if let Some((_, value)) = pass.params.iter().find(|(param, _)| param == name) {
-                            pass.program.set(uniform, &[*value]);
-                        }
-                    }
-                }
-            }
-            self.fullscreen.draw();
+            self.run(pass, input.raw(), (frame.width(), frame.height()), time);
         }
         for target in held {
             self.pool.give(target);
         }
+    }
+
+    /// Draws `picture` with `pass` over what `to` (`None`: the current surface) of
+    /// `size` holds: as much of it as the alpha the pass gives its pixels, the rest
+    /// what was there. One picture laid over another: a wallpaper fading into the next.
+    pub fn lay_over(
+        &mut self,
+        pass: &PostPass,
+        picture: &Target,
+        to: Option<glow::Framebuffer>,
+        size: (u32, u32),
+    ) {
+        self.gl.bind_framebuffer(to, size);
+        self.gl.set_blend(Blend::Alpha);
+        self.run(pass, picture.texture.raw(), (picture.width(), picture.height()), 0.0);
+        self.gl.set_blend(Blend::None);
+    }
+
+    /// One pass over `input`, into whatever is bound, blended as is set.
+    fn run(&mut self, pass: &PostPass, input: glow::Texture, resolution: (u32, u32), time: f32) {
+        pass.program.bind();
+        self.gl.bind_texture(0, input);
+        for uniform in &pass.program.uniforms {
+            match uniform.name.as_str() {
+                "u_Frame" => pass.program.set_sampler(uniform, 0),
+                "u_Resolution" => pass.program.set(uniform, &[resolution.0 as f32, resolution.1 as f32]),
+                "u_Time" => pass.program.set(uniform, &[time]),
+                name => {
+                    if let Some((_, value)) = pass.params.iter().find(|(param, _)| param == name) {
+                        pass.program.set(uniform, &[*value]);
+                    }
+                }
+            }
+        }
+        self.fullscreen.draw();
     }
 }
