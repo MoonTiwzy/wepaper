@@ -380,13 +380,15 @@ pub fn render_env_vars(env: RenderEnv) -> Vec<(&'static str, String)> {
         ("WEBKIT_SKIA_CPU_PAINTING_THREADS", threads.clone()),
         ("WEBKIT_GST_DISABLE_GL_SINK", "1".to_owned()),
         ("WEBKIT_GST_DMABUF_SINK_DISABLED", "1".to_owned()),
-        // EGL/Mesa/Vulkan fence if WebGL or media probes GL or Vulkan.
+        // EGL/GLX/Mesa/Vulkan/CUDA fence if WebGL or media probes GL, GLX, Vulkan, or CUDA.
+        ("__GLX_VENDOR_LIBRARY_NAME", "mesa".to_owned()),
         ("LIBGL_ALWAYS_SOFTWARE", "1".to_owned()),
         ("GALLIUM_DRIVER", "llvmpipe".to_owned()),
         ("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe".to_owned()),
         ("LP_NUM_THREADS", threads),
         ("VK_DRIVER_FILES", "/dev/null".to_owned()),
         ("VK_ICD_FILENAMES", "/dev/null".to_owned()),
+        ("CUDA_VISIBLE_DEVICES", String::new()),
     ]);
     if let Some(mesa) = mesa_egl_vendor_json() {
         vars.push(("__EGL_VENDOR_LIBRARY_FILENAMES", mesa.to_string_lossy().into_owned()));
@@ -532,6 +534,9 @@ impl Plugins {
             .envs(render_env_vars(self.render_env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if self.render_env.cpu {
+            command.env_remove("LIBVA_DRIVER_NAME").env_remove("VDPAU_DRIVER");
+        }
         if let Some(frames) = &frames {
             use std::os::unix::process::CommandExt;
             let from = frames.as_raw_fd();
@@ -749,10 +754,12 @@ mod tests {
         assert_eq!(get("WEBKIT_DISABLE_COMPOSITING_MODE"), Some("1"));
         assert_eq!(get("WEBKIT_SKIA_ENABLE_CPU_RENDERING"), Some("1"));
         assert_eq!(get("WEBKIT_SKIA_CPU_PAINTING_THREADS"), Some("3"));
+        assert_eq!(get("__GLX_VENDOR_LIBRARY_NAME"), Some("mesa"));
         assert_eq!(get("LIBGL_ALWAYS_SOFTWARE"), Some("1"));
         assert_eq!(get("GALLIUM_DRIVER"), Some("llvmpipe"));
         assert_eq!(get("LP_NUM_THREADS"), Some("3"));
         assert_eq!(get("VK_DRIVER_FILES"), Some("/dev/null"));
         assert_eq!(get("VK_ICD_FILENAMES"), Some("/dev/null"));
+        assert_eq!(get("CUDA_VISIBLE_DEVICES"), Some(""));
     }
 }

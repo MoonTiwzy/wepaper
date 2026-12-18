@@ -92,6 +92,7 @@ pub unsafe fn prepare_software_gl_env(gl_threads: u32) -> Option<PathBuf> {
         if let Some(path) = &vendor {
             std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", path);
         }
+        std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "mesa");
         std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
         std::env::set_var("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe");
@@ -99,6 +100,9 @@ pub unsafe fn prepare_software_gl_env(gl_threads: u32) -> Option<PathBuf> {
         std::env::set_var("LP_NUM_THREADS", &threads);
         std::env::set_var("VK_DRIVER_FILES", "/dev/null");
         std::env::set_var("VK_ICD_FILENAMES", "/dev/null");
+        std::env::set_var("CUDA_VISIBLE_DEVICES", "");
+        std::env::remove_var("LIBVA_DRIVER_NAME");
+        std::env::remove_var("VDPAU_DRIVER");
     }
     vendor
 }
