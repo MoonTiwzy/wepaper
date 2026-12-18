@@ -1,0 +1,77 @@
+#version 450
+
+// Universal Vulkan 1.1 Core (SPIR-V 1.3) compute shader:
+// 2-plane YCbCr (NV12 R8+R8G8, P010/P012/P016 R16+R16G16; 4:2:0 / 4:2:2 /
+// 4:4:4 / 4:0:0) -> RGBA8 or BGRA8 storage image.
+//
+// Color matrix (BT.601/709/2020, limited/full, 8/10/12/16-bit, Identity GBR,
+// Mono), R/B channel swap, display crop anti-bleed, chroma siting, downscale,
+// and Y-flip are all encoded branchlessly in the 128-byte push-constant block.
+//
+// Offline regeneration (requires glslc, spirv-opt, spirv-val):
+//   RGBA8 variant (OpCapability Shader only):
+//     glslc -fshader-stage=compute -Os --target-env=vulkan1.1 engine/src/video/vk/yuv_to_rgb.comp -o - | spirv-opt -Os --strip-debug --strip-nonsemantic - -o /tmp/rgba8.spv && spirv-val --target-env vulkan1.1 /tmp/rgba8.spv
+//   FORMATLESS variant (adds StorageImageWriteWithoutFormat for native BGRA8):
+//     glslc -DFORMATLESS_DST -fshader-stage=compute -Os --target-env=vulkan1.1 engine/src/video/vk/yuv_to_rgb.comp -o - | spirv-opt -Os --strip-debug --strip-nonsemantic - -o /tmp/formatless.spv && spirv-val --target-env vulkan1.1 /tmp/formatless.spv
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_y;
+layout(set = 0, binding = 1) uniform sampler2D u_uv;
+#ifdef FORMATLESS_DST
+layout(set = 0, binding = 2) writeonly uniform image2D u_dst;
+#else
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D u_dst;
+#endif
+
+// 128 bytes total (== Vulkan 1.0 mandatory maxPushConstantsSize).
+layout(push_constant) uniform Params {
+    uvec2 dst_size;    // offset   0: output (width, height) in pixels
+    uint  box_2x2;     // offset   8: 0 = 1-tap bilinear, non-zero = 4-tap area filter (>2x downscale)
+    uint  _pad;        // offset  12
+    vec4  uv_y_xform;  // offset  16: (origin.x, origin.y, step.x, step.y)
+    vec4  uv_y_clamp;  // offset  32: (min.x, min.y, max.x, max.y)
+    vec4  uv_c_xform;  // offset  48: (origin.x, origin.y, step.x, step.y)
+    vec4  uv_c_clamp;  // offset  64: (min.x, min.y, max.x, max.y)
+    vec4  row0;        // offset  80: out.r (or out.b when swapped) = dot(row0, vec4(y, u, v, 1))
+    vec4  row1;        // offset  96: out.g                         = dot(row1, vec4(y, u, v, 1))
+    vec4  row2;        // offset 112: out.b (or out.r when swapped) = dot(row2, vec4(y, u, v, 1))
+} pc;
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= pc.dst_size.x || pos.y >= pc.dst_size.y) {
+        return;
+    }
+
+    vec2 dst_f = vec2(pos) + 0.5;
+    vec2 uy = pc.uv_y_xform.xy + dst_f * pc.uv_y_xform.zw;
+    vec2 uc = pc.uv_c_xform.xy + dst_f * pc.uv_c_xform.zw;
+
+    float y_raw;
+    vec2 uv_raw;
+
+    if (pc.box_2x2 != 0u) {
+        vec2 dy = pc.uv_y_xform.zw * 0.25;
+        vec2 dc = pc.uv_c_xform.zw * 0.25;
+        y_raw = 0.25 * (
+            textureLod(u_y, clamp(uy - dy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + vec2(dy.x, -dy.y), pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + vec2(-dy.x, dy.y), pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + dy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r
+        );
+        uv_raw = 0.25 * (
+            textureLod(u_uv, clamp(uc - dc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+            textureLod(u_uv, clamp(uc + vec2(dc.x, -dc.y), pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+            textureLod(u_uv, clamp(uc + vec2(-dc.x, dc.y), pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+            textureLod(u_uv, clamp(uc + dc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg
+        );
+    } else {
+        y_raw  = textureLod(u_y,  clamp(uy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r;
+        uv_raw = textureLod(u_uv, clamp(uc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg;
+    }
+
+    vec4 yuv1 = vec4(y_raw, uv_raw, 1.0);
+    vec3 rgb = clamp(vec3(dot(pc.row0, yuv1), dot(pc.row1, yuv1), dot(pc.row2, yuv1)), 0.0, 1.0);
+    imageStore(u_dst, ivec2(pos), vec4(rgb, 1.0));
+}

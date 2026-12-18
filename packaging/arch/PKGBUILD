@@ -9,6 +9,7 @@ license=('MIT')
 depends=('libglvnd' 'wayland')
 makedepends=('cargo' 'git')
 optdepends=('mpv: video wallpapers, video textures and sound'
+            'vulkan-icd-loader: hardware video decoding via Vulkan Video'
             'ffmpeg: cheaper copies of videos larger than the monitor'
             'libpulse: audio-reactive wallpapers (parec)'
             'fontconfig: text layers that name a system font'

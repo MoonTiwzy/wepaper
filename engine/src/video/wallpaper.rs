@@ -14,8 +14,15 @@ pub(crate) struct VideoHold {
 }
 
 impl VideoHold {
+    /// Joins as a silent holder (e.g. a scene video texture).
     pub(crate) fn new(stream: SharedVideo) -> Self {
         let key = stream.borrow_mut().join();
+        Self { stream, key }
+    }
+
+    /// Joins as an audible holder (a video wallpaper).
+    pub(crate) fn new_heard(stream: SharedVideo) -> Self {
+        let key = stream.borrow_mut().join_heard();
         Self { stream, key }
     }
 
@@ -61,7 +68,7 @@ impl VideoInstance {
     pub(crate) fn new(project: Project, stream: SharedVideo) -> Self {
         Self {
             project,
-            hold: VideoHold::new(stream),
+            hold: VideoHold::new_heard(stream),
             fill: Fill::Cover,
             frame: crate::Frame::default(),
             quad: None,
@@ -124,18 +131,18 @@ impl VideoInstance {
     /// Sets how loud the video is, 0 to 100. Shown on several outputs it is one
     /// video, as loud as it was set last.
     pub fn set_volume(&mut self, volume: f32) {
-        self.hold.stream.borrow().set_volume(volume);
+        self.hold.stream.borrow_mut().set_volume(volume);
     }
 
     /// Switches audio track decoding on or off on the underlying stream.
     pub fn set_audio(&self, on: bool) {
-        self.hold.stream.borrow().set_audio(on);
+        self.hold.stream.borrow_mut().set_audio(on);
     }
 
     /// Sets how fast the video plays: 1 as it was made. Shown on several outputs it
     /// is one video, at the speed set last.
     pub fn set_rate(&mut self, rate: f32) {
-        self.hold.stream.borrow().set_speed(rate);
+        self.hold.stream.borrow_mut().set_speed(rate);
     }
 
     /// Pauses or resumes. A video shown on several outputs stops only when all pause it.
@@ -184,7 +191,10 @@ impl VideoInstance {
         force: bool,
     ) -> bool {
         let mut stream = self.hold.stream.borrow_mut();
-        if !stream.is_software() && stream.holder_count() == 1 && self.frame == crate::Frame::default() {
+        if stream.supports_direct_render()
+            && stream.holder_count() == 1
+            && self.frame == crate::Frame::default()
+        {
             stream.drain_events();
             let reuse_offscreen = to.is_some() && stream.has_frame();
             if !reuse_offscreen && stream.direct_fill_ready(self.fill) {

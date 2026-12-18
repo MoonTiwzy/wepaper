@@ -2,6 +2,7 @@
 resolver = "3"
 members = ["engine", "ipc", "json", "web"]
 default-members = [".", "engine", "ipc", "json"]
+exclude = ["vendor/cros-codecs-stateless", "vendor/re_mp4"]
 
 [workspace.package]
 version = "0.3.2"
@@ -45,9 +46,11 @@ keywords = ["wayland", "wallpaper", "wallpaper-engine", "layer-shell"]
 categories = ["command-line-utilities", "graphics"]
 
 [features]
-default = ["script"]
+default = ["script", "vulkan-video"]
 # SceneScript (QuickJS). Without it scenes play, their scripts do not run.
 script = ["wepaper-engine/script"]
+# Native zero-CUDA Vulkan Video hardware decoding (H.264, H.265, AV1, VP9) over DMA-BUF.
+vulkan-video = ["wepaper-engine/vulkan-video"]
 
 [dependencies]
 wepaper-engine.workspace = true

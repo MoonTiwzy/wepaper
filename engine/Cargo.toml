@@ -9,8 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["script"]
+default = ["script", "vulkan-video"]
 script = ["dep:rquickjs"]
+vulkan-video = ["dep:cros-codecs-stateless", "dep:re_mp4", "dep:matroska-demuxer"]
 
 [dependencies]
 wepaper-json.workspace = true
@@ -22,6 +23,9 @@ libloading = "0.8"
 log.workspace = true
 png.workspace = true
 rquickjs = { version = "0.9", default-features = false, features = ["loader"], optional = true }
+cros-codecs-stateless = { path = "../vendor/cros-codecs-stateless", optional = true }
+re_mp4 = { path = "../vendor/re_mp4", optional = true }
+matroska-demuxer = { version = "0.8", optional = true }
 zune-jpeg = "0.4"
 
 [lints]

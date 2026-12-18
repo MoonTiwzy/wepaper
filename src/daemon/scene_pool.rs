@@ -162,10 +162,11 @@ impl Daemon {
         let compress = self.settings.compress_textures;
         match &mut self.backend {
             Backend::Gpu { gl, .. } => {
+                let _ = gl.make_current_surfaceless();
                 gl.engine.set_max_texture_side(tex_max);
                 gl.engine.set_auto_max_texture_side(auto_tex);
                 gl.engine.set_compress_textures(compress);
-                gl.engine.videos().options.hardware_decode = hw_decode;
+                gl.engine.videos().set_hardware_decode(hw_decode);
                 gl.engine.videos().set_limits(limits, max_width);
             }
             Backend::Cpu { sw_videos, gl, .. } => {
@@ -188,7 +189,13 @@ impl Daemon {
         let prev = std::mem::replace(&mut slot.media, SlotMedia::None);
         match prev {
             SlotMedia::None => false,
-            SlotMedia::Video(_) => true,
+            SlotMedia::Video(video) => {
+                if let Some(gl) = self.backend.gl_mut() {
+                    let _ = gl.make_current_surfaceless();
+                }
+                drop(video);
+                true
+            }
             SlotMedia::Scene(sid) => {
                 let mut remove = false;
                 if let Some(shared) = self.shared_scenes.get_mut(&sid) {

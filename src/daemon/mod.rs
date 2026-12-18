@@ -1164,7 +1164,9 @@ impl Daemon {
                     paint_wallpaper(gl, &mut shared.wallpaper, look, clock, &input, to, size, force, true)
                 }),
                 Some(SlotMedia::Video(wallpaper)) => {
-                    if let Wallpaper::Video(video) = wallpaper {
+                    if let Wallpaper::Video(video) = wallpaper
+                        && video.stream().borrow().is_software()
+                    {
                         let _ = video.stream().borrow_mut().ensure_gl_texture(gl.engine.gl());
                     }
                     paint_wallpaper(gl, wallpaper, look, clock, &input, to, size, force, false)
@@ -1225,7 +1227,27 @@ impl Daemon {
     /// outputs is heard on one of them.
     fn apply_sound(&mut self) {
         let (audio, volume) = (!self.settings.mute && self.settings.volume > 0.0, self.settings.volume);
-        self.backend.set_video_sound(audio, volume);
+        if !audio {
+            // Globally silent: turn audio decoding off across all live streams and hub defaults.
+            self.backend.set_video_sound(false, 0.0);
+        } else {
+            // Update hub defaults for future opens without transiently enabling audio on a
+            // heard video whose per-output `look/volume` is 0.
+            match &mut self.backend {
+                Backend::Gpu { gl, .. } => {
+                    gl.engine.videos().options.audio = true;
+                    gl.engine.videos().options.volume = volume;
+                }
+                Backend::Cpu { sw_videos, gl, .. } => {
+                    sw_videos.options.audio = true;
+                    sw_videos.options.volume = volume;
+                    if let Some(gl) = gl {
+                        gl.engine.videos().options.audio = true;
+                        gl.engine.videos().options.volume = volume;
+                    }
+                }
+            }
+        }
         let heard = sound::heard(&self.sounding);
         let mut scene_heard: HashMap<u64, (bool, f32)> = HashMap::new();
         for (&id, slot) in &mut self.slots {

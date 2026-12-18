@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use glow::HasContext;
+use khronos_egl as egl;
 
 use super::Target;
+use super::dmabuf::{DmaBufDesc, DrmDeviceId, filter_2d_modifiers};
+use super::egl::{Egl, EglBridge, EglImageHandle};
 
 /// Something the GPU or its driver refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,12 @@ pub struct Caps {
     pub lenient_shaders: bool,
     /// `glCopyImageSubData` is available (OpenGL 4.3+ or `GL_ARB_copy_image`).
     pub copy_image: bool,
+    /// Linux DMA-BUF images can be imported into `GL_TEXTURE_2D` via `EGLImage`.
+    pub dmabuf_import: bool,
+    /// Explicit DRM format modifiers can be queried and supplied on DMA-BUF import.
+    pub dmabuf_modifiers: bool,
+    /// DRM device node backing the active EGL display, when available.
+    pub drm_device: Option<DrmDeviceId>,
 }
 
 /// Whether a GL `RENDERER` string names a software rasteriser.
@@ -117,6 +126,7 @@ pub(crate) type Loader = Box<dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void>
 struct Shared {
     raw: glow::Context,
     loader: Loader,
+    egl: Option<EglBridge>,
     caps: Caps,
     memory: Cell<Memory>,
     state: RefCell<State>,
@@ -151,9 +161,16 @@ impl Gl {
         }
     }
 
-    pub(super) fn new(raw: glow::Context, compatibility: bool, loader: Loader) -> Self {
+    pub(super) fn new(
+        raw: glow::Context,
+        compatibility: bool,
+        loader: Loader,
+        egl: Rc<Egl>,
+        display: egl::Display,
+        bridge_alive: Rc<Cell<bool>>,
+    ) -> Self {
         // SAFETY: the context `raw` was loaded from is current (the caller made it so).
-        let caps = unsafe {
+        let (caps, egl_bridge) = unsafe {
             let extensions = raw.supported_extensions();
             let vendor = raw.get_parameter_string(glow::VENDOR);
             let renderer = raw.get_parameter_string(glow::RENDERER);
@@ -163,7 +180,16 @@ impl Gl {
             let copy_image = ((!gl_version.is_embedded && (gl_version.major, gl_version.minor) >= (4, 3))
                 || extensions.contains("GL_ARB_copy_image"))
                 && !loader(c"glCopyImageSubData").is_null();
-            Caps {
+            let (dmabuf_import, dmabuf_modifiers, drm_device, egl_bridge) = if software {
+                (false, false, None, None)
+            } else {
+                let bridge = EglBridge::probe(egl, display, bridge_alive, extensions, &loader);
+                let dmabuf_import = bridge.can_import_dmabuf();
+                let dmabuf_modifiers = dmabuf_import && bridge.has_dmabuf_modifiers();
+                let drm_device = bridge.query_drm_device();
+                (dmabuf_import, dmabuf_modifiers, drm_device, Some(bridge))
+            };
+            let caps = Caps {
                 // NVIDIA's compiler, given no #version in a compatibility context, takes
                 // HLSL's implicit conversions with a warning instead of an error.
                 lenient_shaders: compatibility && vendor.contains("NVIDIA"),
@@ -176,11 +202,16 @@ impl Gl {
                     && raw.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) > 0,
                 max_texture_size: raw.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32,
                 copy_image,
-            }
+                dmabuf_import,
+                dmabuf_modifiers,
+                drm_device,
+            };
+            (caps, egl_bridge)
         };
         Self(Rc::new(Shared {
             raw,
             loader,
+            egl: egl_bridge,
             caps,
             memory: Cell::default(),
             state: RefCell::default(),
@@ -201,6 +232,64 @@ impl Gl {
     /// What the context can do.
     pub fn caps(&self) -> &Caps {
         &self.0.caps
+    }
+
+    /// DRM device node backing the active EGL display, when available.
+    pub fn drm_device(&self) -> Option<&DrmDeviceId> {
+        self.0.caps.drm_device.as_ref()
+    }
+
+    /// Queries `(modifier, external_only)` pairs supported by EGL for DRM `fourcc`.
+    ///
+    /// Callers targeting `GL_TEXTURE_2D` must filter `!external_only` (or use
+    /// [`query_dmabuf_2d_modifiers`](Self::query_dmabuf_2d_modifiers)). Returns an empty
+    /// vector on software renderers or when `EGL_EXT_image_dma_buf_import_modifiers` is absent.
+    pub fn query_dmabuf_modifiers(&self, fourcc: u32) -> Vec<(u64, bool)> {
+        if !self.0.caps.dmabuf_modifiers {
+            return Vec::new();
+        }
+        self.0.egl.as_ref().map_or_else(Vec::new, |bridge| bridge.query_dmabuf_modifiers(fourcc))
+    }
+
+    /// Queries DRM format modifiers usable with `GL_TEXTURE_2D` (`!external_only`) for `fourcc`,
+    /// ordering non-linear tiled modifiers ahead of `DRM_FORMAT_MOD_LINEAR`.
+    pub fn query_dmabuf_2d_modifiers(&self, fourcc: u32) -> Vec<u64> {
+        filter_2d_modifiers(&self.query_dmabuf_modifiers(fourcc))
+    }
+
+    pub(super) fn create_dmabuf_image(&self, desc: &DmaBufDesc) -> Result<EglImageHandle, GpuError> {
+        let Some(bridge) = self.0.egl.as_ref() else {
+            return Err(GpuError("this OpenGL context cannot import DMA-BUF textures".to_owned()));
+        };
+        bridge.create_dmabuf_image(desc)
+    }
+
+    pub(super) fn destroy_egl_image(&self, handle: EglImageHandle) {
+        if let Some(bridge) = self.0.egl.as_ref() {
+            bridge.destroy_image(handle);
+        }
+    }
+
+    pub(super) fn has_egl_image_oes(&self) -> bool {
+        self.0.egl.as_ref().is_some_and(EglBridge::has_oes_target)
+    }
+
+    pub(super) fn has_egl_image_ext_storage(&self) -> bool {
+        self.0.egl.as_ref().is_some_and(EglBridge::has_ext_storage)
+    }
+
+    pub(super) fn bind_egl_image_oes(&self, handle: EglImageHandle) -> Result<(), GpuError> {
+        let Some(bridge) = self.0.egl.as_ref() else {
+            return Err(GpuError("this OpenGL context cannot import DMA-BUF textures".to_owned()));
+        };
+        bridge.bind_image_oes(handle)
+    }
+
+    pub(super) fn bind_egl_image_ext_storage(&self, handle: EglImageHandle) -> Result<(), GpuError> {
+        let Some(bridge) = self.0.egl.as_ref() else {
+            return Err(GpuError("this OpenGL context cannot import DMA-BUF textures".to_owned()));
+        };
+        bridge.bind_image_ext_storage(handle)
     }
 
     /// Video memory allocated through this handle.

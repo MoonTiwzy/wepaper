@@ -1,9 +1,15 @@
 //! One playing video.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+#[cfg(feature = "vulkan-video")]
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+#[cfg(feature = "vulkan-video")]
+use std::path::PathBuf;
+#[cfg(feature = "vulkan-video")]
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +19,12 @@ use crate::gpu::{Blend, Depth, Gl, MemoryClass, Target, Texture, TextureFormat};
 
 use super::mpv::{self, Api};
 use super::tape;
+#[cfg(feature = "vulkan-video")]
+use super::vulkan::{VulkanBackend, VulkanDevicePool};
+
+/// Hardware decode options forced on `libmpv` so `libcuda.so` is never loaded by fallback paths.
+const MPV_HWDEC: &str = "no";
+const MPV_GPU_HWDEC_INTEROP: &str = "no";
 
 /// Why a video does not play.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +40,9 @@ impl std::error::Error for VideoError {}
 
 /// Something a thread can poke to wake the loop that draws: an eventfd.
 ///
-/// libmpv says "a new frame is ready" from its own threads; the daemon sleeps in
+/// Decoders say "a new frame is ready" from their own threads; the daemon sleeps in
 /// `poll` on this descriptor among others.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Waker(Arc<OwnedFd>);
 
 impl Waker {
@@ -68,8 +80,7 @@ impl Waker {
 /// How a video is played.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoOptions {
-    /// Decode on the GPU. Off by default: a decoder session costs more video memory
-    /// than the frames themselves.
+    /// Decode on the GPU via zero-CUDA Vulkan Video when supported. Off by default.
     pub hardware_decode: bool,
     /// Frames are drawn no wider than this many pixels; 0 for the video's own size.
     pub max_width: u32,
@@ -158,7 +169,12 @@ impl CpuFrame {
         unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
     }
 
+    #[cfg(test)]
     fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    fn as_mut_ptr_inner(&mut self) -> *mut u8 {
         self.ptr
     }
 }
@@ -181,7 +197,7 @@ struct SwGlMirror {
     serial: u64,
 }
 
-enum Backend {
+enum MpvTarget {
     Gl {
         gl: Gl,
         target: Option<Target>,
@@ -297,7 +313,7 @@ fn upload_sw_to_gl(gl: &Gl, mirror: &mut Option<SwGlMirror>, frame: &CpuFrame, s
 }
 
 /// Clamps `(width, height)` to `max_width` while keeping aspect ratio and positive dimensions.
-fn clamp_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+pub(crate) fn clamp_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     if max_width > 0 && width > max_width {
         let h = ((u64::from(height) * u64::from(max_width)) / u64::from(width)).max(1) as u32;
         (max_width, h)
@@ -310,43 +326,6 @@ fn clamp_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
 struct Signal {
     fresh: AtomicBool,
     waker: Option<Waker>,
-}
-
-/// A playing video and its current frame (GPU texture or 64-byte-aligned CPU `bgr0` buffer).
-pub struct VideoStream {
-    api: &'static Api,
-    backend: Backend,
-    handle: *mut mpv::Handle,
-    render: *mut mpv::RenderContext,
-    /// Leaked into libmpv's callback for as long as `render` lives.
-    signal: *const Signal,
-    max_width: u32,
-    /// Who holds the stream, and whether each wants it paused.
-    holders: Vec<(u64, bool)>,
-    paused: bool,
-    ended: bool,
-    /// Counts the frames rendered so far.
-    serial: u64,
-    /// A file was started part way in: once it plays, loops go back to its beginning.
-    restart_at_zero: bool,
-    /// The size frames are shown at, as the player last announced it.
-    shown: (Option<i64>, Option<i64>),
-    /// How long one copy of the video is on the tape that plays; `None` when the
-    /// file plays as itself.
-    copy: Option<f64>,
-    /// The file that plays, held open: its descriptor is the short name the tape
-    /// calls it by, which the player opens some time after it is told to.
-    file: Option<std::fs::File>,
-    /// Async `keepaspect`/`panscan` fill state synced with libmpv in GL mode.
-    mpv_fill: MpvFillState,
-    /// Latched `MPV_RENDER_UPDATE_FRAME` for software streams so deferred backbuffers never drop frames.
-    pending_sw_frame: bool,
-    /// Output FPS cap used for guarded `vd-lavc-skipframe=nonref` on software streams (`0.0` = uncapped).
-    target_fps: f64,
-    /// Lifecycle of dynamic `vd-lavc-skipframe=nonref`.
-    skipframe_state: SkipFrameState,
-    /// Whether `container-fps` has been checked for the current media file.
-    skipframe_probed: bool,
 }
 
 /// What the player's announcements of the frame's width and height are marked with.
@@ -374,35 +353,53 @@ unsafe extern "C" fn on_update(context: *mut c_void) {
     }
 }
 
-impl VideoStream {
-    /// Starts playing `path` in a loop on `gl`. When `gl` is a software rasterizer
-    /// (`llvmpipe`), frames are rendered with libmpv's software backend (`zimg`/SIMD)
-    /// and uploaded into a GL texture rather than running mpv's GLSL YUV pipeline on CPU.
-    pub fn open(
-        gl: &Gl,
-        path: &Path,
-        options: &VideoOptions,
-        waker: Option<Waker>,
-    ) -> Result<Self, VideoError> {
-        if is_software_gl(gl) {
-            Self::open_inner(Some(gl), true, path, options, waker)
-        } else {
-            Self::open_inner(Some(gl), false, path, options, waker)
-        }
-    }
+/// Zero-CUDA `libmpv` video backend (OpenGL or `MPV_RENDER_API_TYPE_SW`).
+///
+/// Always forces `hwdec=no` and `gpu-hwdec-interop=no` so `libmpv` never loads `libcuda.so`
+/// or opens a CUDA/NVDEC context.
+struct MpvBackend {
+    api: &'static Api,
+    target: MpvTarget,
+    handle: *mut mpv::Handle,
+    render: *mut mpv::RenderContext,
+    /// Leaked into libmpv's callback for as long as `render` lives.
+    signal: *const Signal,
+    max_width: u32,
+    paused: bool,
+    ended: bool,
+    /// A file was started part way in: once it plays, loops go back to its beginning.
+    restart_at_zero: bool,
+    /// The size frames are shown at, as the player last announced it.
+    shown: (Option<i64>, Option<i64>),
+    /// How long one copy of the video is on the tape that plays; `None` when the
+    /// file plays as itself.
+    copy: Option<f64>,
+    /// The file that plays, held open: its descriptor is the short name the tape
+    /// calls it by, which the player opens some time after it is told to.
+    file: Option<std::fs::File>,
+    /// Async `keepaspect`/`panscan` fill state synced with libmpv in GL mode.
+    mpv_fill: MpvFillState,
+    /// Latched `MPV_RENDER_UPDATE_FRAME` for software streams so deferred backbuffers never drop frames.
+    pending_sw_frame: bool,
+    /// Output FPS cap used for guarded `vd-lavc-skipframe=nonref` on software streams (`0.0` = uncapped).
+    target_fps: f64,
+    /// Lifecycle of dynamic `vd-lavc-skipframe=nonref`.
+    skipframe_state: SkipFrameState,
+    /// Whether `container-fps` has been checked for the current media file.
+    skipframe_probed: bool,
+}
 
-    /// Starts playing `path` in a loop with `MPV_RENDER_API_TYPE_SW` directly into
-    /// CPU memory (`bgr0` / `WL_SHM_FORMAT_XRGB8888`), creating no OpenGL or EGL context.
-    pub fn open_sw(path: &Path, options: &VideoOptions, waker: Option<Waker>) -> Result<Self, VideoError> {
-        Self::open_inner(None, true, path, options, waker)
-    }
-
+impl MpvBackend {
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         gl: Option<&Gl>,
         software: bool,
         path: &Path,
         options: &VideoOptions,
         waker: Option<Waker>,
+        start_secs: f64,
+        rate: f32,
+        paused: bool,
     ) -> Result<Self, VideoError> {
         let api = mpv::api().ok_or_else(|| VideoError("libmpv is not installed".to_owned()))?;
         let text = |value: &str| {
@@ -426,17 +423,20 @@ impl VideoStream {
             let threads = decode_threads.to_string();
             let audio_on = options.audio && options.volume > 0.0;
             let volume = format!("{:.0}", options.volume.clamp(0.0, 100.0));
-            let hwdec = if !software && options.hardware_decode { "auto-safe" } else { "no" };
-            let interop = if !software && options.hardware_decode { "auto" } else { "no" };
+            let speed = format!("{:.3}", if rate.is_finite() { rate.clamp(0.01, 100.0) } else { 1.0 });
+            let start_pos = if start_secs.is_finite() && start_secs > 0.001 {
+                Some(format!("{start_secs:.3}"))
+            } else {
+                None
+            };
             let demuxer_bytes = if software { "2MiB" } else { "4MiB" };
 
             let common: &[(&str, &str)] = &[
                 ("vo", "libmpv"),
-                ("hwdec", hwdec),
-                // Without this the renderer sets up every GPU decoder's interop at start
-                // (a CUDA context on NVIDIA: a hundred megabytes of video memory) in case
-                // it is ever wanted.
-                ("gpu-hwdec-interop", interop),
+                // Hardware decoding uses Vulkan Video directly; libmpv stays software-only so
+                // CUDA/NVDEC interop is never probed or loaded.
+                ("hwdec", MPV_HWDEC),
+                ("gpu-hwdec-interop", MPV_GPU_HWDEC_INTEROP),
                 ("loop-file", "inf"),
                 ("terminal", "no"),
                 ("msg-level", "all=no"),
@@ -447,6 +447,8 @@ impl VideoStream {
                 ("sid", "no"),
                 ("aid", if audio_on { "auto" } else { "no" }),
                 ("volume", &volume),
+                ("speed", &speed),
+                ("pause", if paused { "yes" } else { "no" }),
                 ("audio-client-name", "wepaper"),
                 ("vd-lavc-dr", "no"),
                 ("video-sync", "audio"),
@@ -517,6 +519,10 @@ impl VideoStream {
                 // An option this libmpv does not know is not worth failing over.
                 let _ = (api.set_option_string)(handle, name_c.as_ptr(), value_c.as_ptr());
             }
+            if let Some(start) = &start_pos {
+                let start_c = text(start)?;
+                let _ = (api.set_option_string)(handle, c"start".as_ptr(), start_c.as_ptr());
+            }
             let code = (api.initialize)(handle);
             if code < 0 {
                 mpv::dismiss(api, handle, ());
@@ -524,7 +530,7 @@ impl VideoStream {
             }
 
             let mut render = std::ptr::null_mut();
-            let backend = if software {
+            let target = if software {
                 let api_type = c"sw";
                 let mut params = [
                     mpv::RenderParam {
@@ -538,7 +544,7 @@ impl VideoStream {
                     mpv::dismiss(api, handle, ());
                     return Err(fail(code, "libmpv could not create a software renderer"));
                 }
-                Backend::Sw { frame: None, last_sw_size: None, gl: gl.cloned(), gl_mirror: None }
+                MpvTarget::Sw { frame: None, last_sw_size: None, gl: gl.cloned(), gl_mirror: None }
             } else {
                 let gl = gl.ok_or_else(|| {
                     mpv::dismiss(api, handle, ());
@@ -570,7 +576,7 @@ impl VideoStream {
                     mpv::dismiss(api, handle, ());
                     return Err(fail(code, "libmpv could not render with this OpenGL context"));
                 }
-                Backend::Gl { gl: gl.clone(), target: None }
+                MpvTarget::Gl { gl: gl.clone(), target: None }
             };
 
             let signal = Box::into_raw(Box::new(Signal { fresh: AtomicBool::new(false), waker }));
@@ -579,18 +585,16 @@ impl VideoStream {
             (api.observe_property)(handle, WIDTH, c"dwidth".as_ptr(), mpv::FORMAT_INT64);
             (api.observe_property)(handle, HEIGHT, c"dheight".as_ptr(), mpv::FORMAT_INT64);
 
-            let mut stream = Self {
+            let mut mpv = Self {
                 api,
-                backend,
+                target,
                 handle,
                 render,
                 signal,
                 max_width: options.max_width,
-                holders: Vec::new(),
-                paused: false,
+                paused,
                 ended: false,
-                serial: 0,
-                restart_at_zero: false,
+                restart_at_zero: start_pos.is_some(),
                 shown: (None, None),
                 copy: None,
                 file: None,
@@ -602,23 +606,19 @@ impl VideoStream {
             };
             // Not the file but a tape of it: the end of one copy runs into the start
             // of the next without the player seeking.
-            let file = CString::new(stream.tape(path))
+            let file = CString::new(mpv.tape(path))
                 .map_err(|_| VideoError("a NUL byte in a video's path".to_owned()))?;
             let mut command = [c"loadfile".as_ptr(), file.as_ptr(), std::ptr::null()];
             let code = (api.command)(handle, command.as_mut_ptr());
             if code < 0 {
                 return Err(fail(code, &format!("{} did not open", path.display())));
             }
-            Ok(stream)
+            Ok(mpv)
         }
     }
 
-    /// What the player is told to open to play `path` in a loop; the stream notes
-    /// what it needs of it.
     fn tape(&mut self, path: &Path) -> Vec<u8> {
         self.file = std::fs::File::open(path).ok();
-        // The file by its descriptor, or by its own name when it does not open (the
-        // player will say why).
         let alias = self.file.as_ref().map(|file| format!("/proc/self/fd/{}", file.as_raw_fd()));
         let tape = tape::of(path, alias.as_deref().map_or(path, Path::new));
         self.copy = tape.copy;
@@ -646,7 +646,6 @@ impl VideoStream {
         (code >= 0).then_some(value)
     }
 
-    /// Sent, not waited for: the player's thread may be busy for longer than a frame.
     fn set(&self, name: &CStr, value: &str) {
         self.set_with_reply(name, value, 0);
     }
@@ -667,9 +666,11 @@ impl VideoStream {
         };
     }
 
-    /// Reads all queued libmpv events without blocking so the queue stays empty even
-    /// while the stream is paused.
-    pub fn drain_events(&mut self) {
+    fn is_software(&self) -> bool {
+        matches!(self.target, MpvTarget::Sw { .. })
+    }
+
+    fn drain_events(&mut self) {
         // SAFETY: the handle is alive; a zero timeout never blocks.
         unsafe {
             loop {
@@ -694,8 +695,6 @@ impl VideoStream {
                         }
                     }
                     mpv::EVENT_SHUTDOWN => self.ended = true,
-                    // A size that goes away for a moment (the player seeks) is kept:
-                    // the frames that follow are the same size.
                     mpv::EVENT_PROPERTY_CHANGE => {
                         let change = event.data.cast::<mpv::EventProperty>();
                         if !change.is_null()
@@ -710,8 +709,6 @@ impl VideoStream {
                             }
                         }
                     }
-                    // Why a file ended is in the event's data; a file that loops only
-                    // ends when it cannot be played.
                     mpv::EVENT_END_FILE => {
                         let end = event.data.cast::<mpv::EndFile>();
                         if !end.is_null() && (*end).reason == mpv::END_FILE_REASON_ERROR {
@@ -724,17 +721,11 @@ impl VideoStream {
         }
     }
 
-    /// Whether libmpv's core has confirmed `keepaspect`/`panscan` matching `fill` with
-    /// no newer async fill update in flight.
-    pub(crate) fn direct_fill_ready(&self, fill: Fill) -> bool {
+    fn direct_fill_ready(&self, fill: Fill) -> bool {
         self.mpv_fill.is_ready(fill)
     }
 
-    /// Asynchronously updates libmpv's `keepaspect`/`panscan` properties to `fill`.
-    ///
-    /// Completion is tracked via `MPV_EVENT_SET_PROPERTY_REPLY` in [`drain_events`](Self::drain_events)
-    /// so direct-to-FBO rendering never races an unapplied fill change.
-    pub(crate) fn sync_mpv_fill(&mut self, fill: Fill) {
+    fn sync_mpv_fill(&mut self, fill: Fill) {
         let Some(token) = self.mpv_fill.request(fill) else {
             return;
         };
@@ -754,9 +745,7 @@ impl VideoStream {
         }
     }
 
-    /// Sets the output FPS cap used to opportunistically drop non-reference B-frames
-    /// (`vd-lavc-skipframe=nonref`) on high-FPS software streams (`0.0` = uncapped).
-    pub fn set_target_fps(&mut self, max_fps: f64) {
+    fn set_target_fps(&mut self, max_fps: f64, serial: u64) {
         let max_fps = if max_fps.is_finite() && max_fps > 0.0 { max_fps } else { 0.0 };
         if (max_fps - self.target_fps).abs() < 1e-3 {
             return;
@@ -776,7 +765,6 @@ impl VideoStream {
         match self.skipframe_state {
             SkipFrameState::Active { .. } => {
                 if self.frame_rate().is_some_and(|fps| should_skip_nonref(fps, max_fps)) {
-                    // Re-verify against the new cap after 1 second of playback.
                     self.skipframe_state =
                         SkipFrameState::Active { enabled_at: Instant::now(), verified: false };
                 } else {
@@ -788,7 +776,7 @@ impl VideoStream {
             SkipFrameState::Inactive | SkipFrameState::Blocked => {
                 self.skipframe_state = SkipFrameState::Inactive;
                 self.skipframe_probed = false;
-                if self.serial > 0 {
+                if serial > 0 {
                     self.maybe_enable_skipframe();
                 }
             }
@@ -842,30 +830,27 @@ impl VideoStream {
         }
     }
 
-    /// Renders directly into `to` (`None` for the default framebuffer) with `FLIP_Y = 1`,
-    /// avoiding an intermediate offscreen [`Target`] for single-output GPU video without
-    /// custom zoom/shift framing.
-    ///
-    /// Returns whether a frame was drawn. Never draws before Frame 0 decodes.
-    pub fn render_direct_to(
+    /// Returns `(drew, has_new_frame)`.
+    fn render_direct_to(
         &mut self,
         to: Option<glow::Framebuffer>,
         size: (u32, u32),
         fill: Fill,
         force: bool,
-    ) -> bool {
+        serial: u64,
+    ) -> (bool, bool) {
         if self.is_software() || size.0 == 0 || size.1 == 0 {
-            return false;
+            return (false, false);
         }
         let (Ok(w_i32), Ok(h_i32)) = (c_int::try_from(size.0), c_int::try_from(size.1)) else {
-            return false;
+            return (false, false);
         };
         self.drain_events();
         if !self.direct_fill_ready(fill) {
             self.sync_mpv_fill(fill);
-            return false;
+            return (false, false);
         }
-        // SAFETY: `self.signal` lives until the stream is dropped.
+        // SAFETY: `self.signal` lives until the backend is dropped.
         let fresh = unsafe { (*self.signal).fresh.swap(false, Ordering::AcqRel) };
         let has_update = if fresh {
             // SAFETY: `self.render` is alive.
@@ -873,10 +858,10 @@ impl VideoStream {
         } else {
             false
         };
-        if !has_update && (!force || self.serial == 0) {
-            return false;
+        if !has_update && (!force || serial == 0) {
+            return (false, false);
         }
-        let Backend::Gl { gl, target } = &mut self.backend else { return false };
+        let MpvTarget::Gl { gl, target } = &mut self.target else { return (false, false) };
         // Drop any stale offscreen target immediately (e.g. after multi-output or zoom ends).
         *target = None;
         // Enforce standard GL defaults per `mpv/render_gl.h:49-59`.
@@ -905,29 +890,20 @@ impl VideoStream {
         gl.invalidate();
         if rc < 0 {
             log::warn!("direct video render of {}x{} failed: {rc}", size.0, size.1);
-            return false;
-        }
-        if has_update {
-            self.serial += 1;
+            return (false, false);
         }
         if self.shown.0.is_none() || self.shown.1.is_none() {
             self.shown = (self.property_i64(c"dwidth"), self.property_i64(c"dheight"));
         }
-        true
+        (true, has_update)
     }
 
-    /// Polls a software stream for an available frame without allocating a [`CpuFrame`].
-    ///
-    /// Latches `MPV_RENDER_UPDATE_FRAME` across calls so a busy backbuffer never loses a
-    /// decoded frame. Returns `Some(((width, height), is_new_frame))` once ready to render
-    /// via [`render_sw_into`](Self::render_sw_into) or [`poll_or_redraw`](Self::poll_or_redraw).
-    /// Returns `None` before Frame 0 decodes even when `force` is `true`.
-    pub fn prepare_sw(&mut self, force: bool) -> Option<((u32, u32), bool)> {
+    fn prepare_sw(&mut self, force: bool, serial: u64) -> Option<((u32, u32), bool)> {
         if !self.is_software() {
             return None;
         }
         self.drain_events();
-        // SAFETY: `self.signal` lives until the stream is dropped.
+        // SAFETY: `self.signal` lives until the backend is dropped.
         let fresh = unsafe { (*self.signal).fresh.swap(false, Ordering::AcqRel) };
         if fresh {
             // SAFETY: `self.render` is alive.
@@ -935,7 +911,7 @@ impl VideoStream {
                 self.pending_sw_frame = true;
             }
         }
-        if !self.pending_sw_frame && (!force || self.serial == 0) {
+        if !self.pending_sw_frame && (!force || serial == 0) {
             return None;
         }
         if self.shown.0.is_none() || self.shown.1.is_none() {
@@ -951,12 +927,7 @@ impl VideoStream {
         Some((size, self.pending_sw_frame))
     }
 
-    /// Renders the current software video frame (`bgr0`) directly into `dst` (e.g. a
-    /// 64-byte-aligned `wl_shm` backbuffer), eliminating an intermediate [`CpuFrame`].
-    ///
-    /// On success, clears any latched update, drops any stale [`CpuFrame`] and GL mirror,
-    /// records `last_sw_size`, and increments [`serial`](Self::serial).
-    pub fn render_sw_into(&mut self, dst: &mut [u8], width: u32, height: u32, stride: usize) -> bool {
+    fn render_sw_into(&mut self, dst: &mut [u8], width: u32, height: u32, stride: usize) -> bool {
         if !self.is_software() || width == 0 || height == 0 {
             return false;
         }
@@ -996,27 +967,18 @@ impl VideoStream {
             return false;
         }
         self.pending_sw_frame = false;
-        if let Backend::Sw { frame, last_sw_size, gl_mirror, .. } = &mut self.backend {
+        if let MpvTarget::Sw { frame, last_sw_size, gl_mirror, .. } = &mut self.target {
             *frame = None;
             *gl_mirror = None;
             *last_sw_size = Some((width, height));
         }
-        self.serial += 1;
         self.check_skipframe_guard();
         true
     }
 
-    /// Draws the newest frame into the texture or CPU buffer if there is one. Returns
-    /// whether the frame changed. Call once a frame on the render thread.
-    pub fn poll(&mut self) -> bool {
-        self.poll_or_redraw(false)
-    }
-
-    /// Like [`poll`](Self::poll), and when `force` is `true` also redraws the last frame
-    /// if its buffer was evicted (e.g. after [`trim_paused`](Self::trim_paused)) or resized.
-    pub fn poll_or_redraw(&mut self, force: bool) -> bool {
+    fn poll_or_redraw(&mut self, force: bool, serial: u64) -> bool {
         self.drain_events();
-        // SAFETY: the signal lives until the stream is dropped.
+        // SAFETY: the signal lives until the backend is dropped.
         let fresh = unsafe { (*self.signal).fresh.swap(false, Ordering::AcqRel) };
         let mut has_update = if fresh {
             // SAFETY: `self.render` is alive.
@@ -1030,18 +992,11 @@ impl VideoStream {
             }
             has_update = self.pending_sw_frame;
         }
-        let needs_redraw = force
-            && self.serial > 0
-            && self.shown.0.is_some()
-            && self.shown.1.is_some()
-            && self.needs_buffer();
+        let needs_redraw =
+            force && serial > 0 && self.shown.0.is_some() && self.shown.1.is_some() && self.needs_buffer();
         if !has_update && !needs_redraw {
             return false;
         }
-        // The player's output thread now waits for this frame to be drawn, for up to
-        // a fifth of a second, and its core may be waiting for that thread: asking
-        // the core anything here would wait for both. So the size is the one it
-        // announced; it is asked for only when a first frame beats the announcement.
         if self.shown.0.is_none() || self.shown.1.is_none() {
             self.shown = (self.property_i64(c"dwidth"), self.property_i64(c"dheight"));
         }
@@ -1051,16 +1006,12 @@ impl VideoStream {
         if width <= 0 || height <= 0 {
             return false;
         }
-        // Frames are stored no larger than they will be shown.
         let (w, h) = clamp_dimensions(width as u32, height as u32, self.max_width);
         if !self.is_software() && !self.mpv_fill.is_pending() {
-            // Offscreen target always receives 100% uncropped video pixels (unless a direct
-            // fill update is already in flight, in which case the aspect-matched target
-            // already matches the video aspect ratio and we must not clobber the pending fill).
             self.sync_mpv_fill(Fill::Stretch);
         }
-        match &mut self.backend {
-            Backend::Gl { gl, target } => {
+        match &mut self.target {
+            MpvTarget::Gl { gl, target } => {
                 if target.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
                     *target = None;
                     match Target::new_in_class(gl, w, h, TextureFormat::Rgba8, MemoryClass::Video) {
@@ -1076,7 +1027,6 @@ impl VideoStream {
                 gl.set_blend(Blend::None);
                 gl.set_depth(Depth::default());
                 gl.set_cull(false);
-                // libmpv's own "top" is our texture's first row, as with pictures from files.
                 let mut fbo = mpv::OpenglFbo {
                     fbo: target.framebuffer().0.get() as c_int,
                     w: w as c_int,
@@ -1084,8 +1034,6 @@ impl VideoStream {
                     internal_format: 0,
                 };
                 let mut flip: c_int = 0;
-                // Left to itself libmpv sleeps in the call until the frame's display time,
-                // which would hold up everything else this thread draws.
                 let mut block: c_int = 0;
                 let mut params = [
                     mpv::RenderParam { kind: mpv::RENDER_PARAM_OPENGL_FBO, data: (&raw mut fbo).cast() },
@@ -1099,10 +1047,10 @@ impl VideoStream {
                 // SAFETY: the render context is alive and our GL context is current; the
                 // parameters point at locals that outlive the call.
                 unsafe { (self.api.render_context_render)(self.render, params.as_mut_ptr()) };
-                // libmpv left the context's state as it pleased.
                 gl.invalidate();
+                true
             }
-            Backend::Sw { frame, last_sw_size, gl, gl_mirror } => {
+            MpvTarget::Sw { frame, last_sw_size, gl, gl_mirror } => {
                 if frame.as_ref().is_none_or(|f| f.size() != (w, h)) {
                     *frame = CpuFrame::new(w, h);
                     if frame.is_none() {
@@ -1122,7 +1070,10 @@ impl VideoStream {
                         data: format.as_ptr() as *mut c_void,
                     },
                     mpv::RenderParam { kind: mpv::RENDER_PARAM_SW_STRIDE, data: (&raw mut stride).cast() },
-                    mpv::RenderParam { kind: mpv::RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr().cast() },
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_SW_POINTER,
+                        data: buf.as_mut_ptr_inner().cast(),
+                    },
                     mpv::RenderParam {
                         kind: mpv::RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
                         data: (&raw mut block).cast(),
@@ -1138,74 +1089,49 @@ impl VideoStream {
                 }
                 self.pending_sw_frame = false;
                 *last_sw_size = Some((w, h));
-                self.serial += 1;
                 if let Some(gl) = gl.as_ref() {
-                    upload_sw_to_gl(gl, gl_mirror, buf, self.serial);
+                    upload_sw_to_gl(gl, gl_mirror, buf, serial + 1);
                 }
                 self.check_skipframe_guard();
-                return true;
+                true
             }
         }
-        self.serial += 1;
-        true
     }
 
     fn needs_buffer(&self) -> bool {
         let Some((w, h)) = self.target_size() else { return false };
-        match &self.backend {
-            Backend::Gl { target, .. } => target.as_ref().is_none_or(|t| (t.width(), t.height()) != (w, h)),
-            Backend::Sw { frame, .. } => frame.as_ref().is_none_or(|f| f.size() != (w, h)),
+        match &self.target {
+            MpvTarget::Gl { target, .. } => target.as_ref().is_none_or(|t| (t.width(), t.height()) != (w, h)),
+            MpvTarget::Sw { frame, .. } => frame.as_ref().is_none_or(|f| f.size() != (w, h)),
         }
     }
 
-    /// Whether this stream uses libmpv's software (`MPV_RENDER_API_TYPE_SW`) backend.
-    pub fn is_software(&self) -> bool {
-        matches!(self.backend, Backend::Sw { .. })
-    }
-
-    /// How many frames have been drawn so far: holders compare it to know a new one came.
-    pub fn serial(&self) -> u64 {
-        self.serial
-    }
-
-    /// Number of active holders sharing this stream.
-    pub fn holder_count(&self) -> usize {
-        self.holders.len()
-    }
-
-    /// Whether libmpv has announced a new frame that has not yet been rendered.
-    pub fn has_fresh_frame(&self) -> bool {
-        // SAFETY: `self.signal` lives until the stream is dropped.
+    fn has_fresh_frame(&self) -> bool {
+        // SAFETY: `self.signal` lives until the backend is dropped.
         self.pending_sw_frame || unsafe { (*self.signal).fresh.load(Ordering::Acquire) }
     }
 
-    /// Whether a frame is currently held in memory (GPU texture or CPU buffer).
-    pub fn has_frame(&self) -> bool {
-        match &self.backend {
-            Backend::Gl { target, .. } => target.is_some(),
-            Backend::Sw { frame, last_sw_size, .. } => frame.is_some() || last_sw_size.is_some(),
+    fn has_frame(&self) -> bool {
+        match &self.target {
+            MpvTarget::Gl { target, .. } => target.is_some(),
+            MpvTarget::Sw { frame, last_sw_size, .. } => frame.is_some() || last_sw_size.is_some(),
         }
     }
 
-    /// The current frame as a GPU texture, once there is one (available in GL mode and
-    /// for software streams attached to a software GL context).
-    pub fn texture(&self) -> Option<&Texture> {
-        match &self.backend {
-            Backend::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
-            Backend::Sw { gl_mirror, .. } => gl_mirror.as_ref().map(|m| &m.texture),
+    fn texture(&self) -> Option<&Texture> {
+        match &self.target {
+            MpvTarget::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
+            MpvTarget::Sw { gl_mirror, .. } => gl_mirror.as_ref().map(|m| &m.texture),
         }
     }
 
-    /// Ensures a software stream's current frame is mirrored into a texture on `gl` and
-    /// returns it. Useful when a pure-CPU stream is later sampled by a lazy GL context.
-    pub fn ensure_gl_texture(&mut self, gl: &Gl) -> Option<&Texture> {
-        if matches!(&self.backend, Backend::Sw { frame: None, .. }) && self.serial > 0 {
-            self.poll_or_redraw(true);
+    fn ensure_gl_texture(&mut self, gl: &Gl, serial: u64) -> Option<&Texture> {
+        if matches!(&self.target, MpvTarget::Sw { frame: None, .. }) && serial > 0 {
+            let _ = self.poll_or_redraw(true, serial);
         }
-        let serial = self.serial;
-        match &mut self.backend {
-            Backend::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
-            Backend::Sw { frame, gl: stored_gl, gl_mirror, .. } => {
+        match &mut self.target {
+            MpvTarget::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
+            MpvTarget::Sw { frame, gl: stored_gl, gl_mirror, .. } => {
                 if stored_gl.is_none() {
                     *stored_gl = Some(gl.clone());
                 }
@@ -1217,80 +1143,57 @@ impl VideoStream {
         }
     }
 
-    /// Detaches any lazily attached GL context and mirror texture from a software stream.
-    ///
-    /// Must be called while the software GL context is still current before tearing down
-    /// `llvmpipe` so `Texture`/`Gl` handles are never dropped after `eglTerminate`.
-    pub fn detach_gl(&mut self) {
-        if let Backend::Sw { gl, gl_mirror, .. } = &mut self.backend {
+    fn detach_gl(&mut self) {
+        if let MpvTarget::Sw { gl, gl_mirror, .. } = &mut self.target {
             *gl_mirror = None;
             *gl = None;
         }
     }
 
-    /// The current CPU `bgr0` frame, for software-rendered streams.
-    pub fn cpu_frame(&self) -> Option<&CpuFrame> {
-        match &self.backend {
-            Backend::Sw { frame, .. } => frame.as_ref(),
-            Backend::Gl { .. } => None,
+    fn cpu_frame(&self) -> Option<&CpuFrame> {
+        match &self.target {
+            MpvTarget::Sw { frame, .. } => frame.as_ref(),
+            MpvTarget::Gl { .. } => None,
         }
     }
 
-    /// Bytes currently held in CPU frame memory for this stream.
-    pub fn cpu_bytes(&self) -> u64 {
-        match &self.backend {
-            Backend::Sw { frame: Some(frame), .. } => frame.byte_len() as u64,
+    fn cpu_bytes(&self) -> u64 {
+        match &self.target {
+            MpvTarget::Sw { frame: Some(frame), .. } => frame.byte_len() as u64,
             _ => 0,
         }
     }
 
-    /// The size frames are currently stored at; `None` before the first frame or while trimmed.
-    pub fn size(&self) -> Option<(u32, u32)> {
-        match &self.backend {
-            Backend::Gl { target, .. } => target.as_ref().map(|t| (t.width(), t.height())),
-            Backend::Sw { frame, last_sw_size, .. } => frame.as_ref().map(CpuFrame::size).or(*last_sw_size),
+    fn size(&self) -> Option<(u32, u32)> {
+        match &self.target {
+            MpvTarget::Gl { target, .. } => target.as_ref().map(|t| (t.width(), t.height())),
+            MpvTarget::Sw { frame, last_sw_size, .. } => frame.as_ref().map(CpuFrame::size).or(*last_sw_size),
         }
     }
 
-    /// The video's announced display dimensions (`dwidth`, `dheight`), before `max_width` capping.
-    pub fn native_size(&self) -> Option<(u32, u32)> {
+    fn native_size(&self) -> Option<(u32, u32)> {
         match self.shown {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
             _ => None,
         }
     }
 
-    /// The rendered frame dimensions after applying `max_width` to [`native_size`](Self::native_size).
-    pub fn target_size(&self) -> Option<(u32, u32)> {
+    fn target_size(&self) -> Option<(u32, u32)> {
         let (w, h) = self.native_size()?;
         Some(clamp_dimensions(w, h, self.max_width))
     }
 
-    /// Updates the maximum frame width; takes effect on the next frame or forced redraw.
-    pub fn set_max_width(&mut self, max_width: u32) {
+    fn set_max_width(&mut self, max_width: u32) {
         self.max_width = max_width;
     }
 
-    /// Whether the file stopped and will not play again (it could not be read).
-    pub fn ended(&self) -> bool {
-        self.ended
-    }
-
-    /// Whether all holders currently want this stream paused.
-    pub fn is_paused(&self) -> bool {
-        self.paused
-    }
-
-    /// Frees this stream's rendered frame buffer when paused (GPU FBO target or CPU `bgr0`
-    /// buffer + GL mirror). Returns `true` if memory was freed. The buffer is recreated
-    /// cleanly on resume or on a forced redraw while paused.
-    pub fn trim_paused(&mut self) -> bool {
+    fn trim_paused(&mut self) -> bool {
         if !self.paused {
             return false;
         }
-        match &mut self.backend {
-            Backend::Gl { target, .. } => target.take().is_some(),
-            Backend::Sw { frame, last_sw_size, gl_mirror, .. } => {
+        match &mut self.target {
+            MpvTarget::Gl { target, .. } => target.take().is_some(),
+            MpvTarget::Sw { frame, last_sw_size, gl_mirror, .. } => {
                 let freed = frame.take().is_some();
                 let freed_mirror = gl_mirror.take().is_some();
                 *last_sw_size = None;
@@ -1299,20 +1202,25 @@ impl VideoStream {
         }
     }
 
-    /// The width of the video as stored in its file, when libmpv knows it.
-    pub fn source_width(&self) -> Option<u32> {
+    fn source_width(&self) -> Option<u32> {
         self.property_i64(c"width").filter(|w| *w > 0).map(|w| w as u32)
     }
 
-    /// Carries on from the same moment in another file: a cheaper copy of the same video.
-    pub fn switch_to(&mut self, path: &Path) {
+    fn frame_rate(&self) -> Option<f64> {
+        self.property_f64(c"container-fps").filter(|fps| *fps > 0.0)
+    }
+
+    fn current_pos(&self) -> f64 {
+        tape::within(self.property_f64(c"time-pos").unwrap_or(0.0), self.copy)
+    }
+
+    fn switch_to(&mut self, path: &Path) {
         if matches!(self.skipframe_state, SkipFrameState::Active { .. }) {
             self.set(c"vd-lavc-skipframe", "default");
         }
         self.skipframe_state = SkipFrameState::Inactive;
         self.skipframe_probed = false;
-        // Where the tape is, and from that where the video is in its own time.
-        let position = tape::within(self.property_f64(c"time-pos").unwrap_or(0.0), self.copy);
+        let position = self.current_pos();
         let Ok(file) = CString::new(self.tape(path)) else { return };
         self.set(c"start", &format!("{position:.3}"));
         let mut command = [c"loadfile".as_ptr(), file.as_ptr(), c"replace".as_ptr(), std::ptr::null()];
@@ -1321,36 +1229,7 @@ impl VideoStream {
         self.restart_at_zero = true;
     }
 
-    /// The video's frame rate, when libmpv knows it.
-    pub fn frame_rate(&self) -> Option<f64> {
-        self.property_f64(c"container-fps").filter(|fps| *fps > 0.0)
-    }
-
-    /// Registers a holder and returns its key for [`hold_paused`](Self::hold_paused).
-    pub fn join(&mut self) -> u64 {
-        let key = self.holders.iter().map(|(k, _)| k + 1).max().unwrap_or(1);
-        self.holders.push((key, false));
-        self.apply_pause();
-        key
-    }
-
-    /// Removes a holder.
-    pub fn leave(&mut self, key: u64) {
-        self.holders.retain(|(k, _)| *k != key);
-        self.apply_pause();
-    }
-
-    /// Says whether one holder wants the video paused. It pauses only when all do:
-    /// freezing one output must not freeze the video on another.
-    pub fn hold_paused(&mut self, key: u64, paused: bool) {
-        if let Some(holder) = self.holders.iter_mut().find(|(k, _)| *k == key) {
-            holder.1 = paused;
-        }
-        self.apply_pause();
-    }
-
-    fn apply_pause(&mut self) {
-        let paused = !self.holders.is_empty() && self.holders.iter().all(|(_, paused)| *paused);
+    fn set_paused(&mut self, paused: bool) {
         if paused != self.paused {
             self.paused = paused;
             self.set(c"pause", if paused { "yes" } else { "no" });
@@ -1369,23 +1248,20 @@ impl VideoStream {
         }
     }
 
-    /// Sets the volume, 0 to 100.
-    pub fn set_volume(&self, volume: f32) {
+    fn set_volume(&self, volume: f32) {
         self.set(c"volume", &format!("{:.0}", volume.clamp(0.0, 100.0)));
     }
 
-    /// Switches the sound track on or off. Off, it is not decoded at all.
-    pub fn set_audio(&self, on: bool) {
+    fn set_audio(&self, on: bool) {
         self.set(c"aid", if on { "auto" } else { "no" });
     }
 
-    /// Plays faster or slower; 1 is normal.
-    pub fn set_speed(&self, speed: f32) {
+    fn set_speed(&self, speed: f32) {
         self.set(c"speed", &format!("{:.3}", speed.clamp(0.01, 100.0)));
     }
 }
 
-impl Drop for VideoStream {
+impl Drop for MpvBackend {
     fn drop(&mut self) {
         // SAFETY: both pointers are alive; the renderer goes before the player, the
         // callback is unset before its data is freed, and nothing uses them after.
@@ -1396,12 +1272,12 @@ impl Drop for VideoStream {
             mpv::dismiss(self.api, self.handle, self.file.take());
             drop(Box::from_raw(self.signal as *mut Signal));
         }
-        match &mut self.backend {
-            Backend::Gl { gl, target } => {
+        match &mut self.target {
+            MpvTarget::Gl { gl, target } => {
                 *target = None;
                 gl.invalidate();
             }
-            Backend::Sw { frame, gl_mirror, .. } => {
+            MpvTarget::Sw { frame, gl_mirror, .. } => {
                 *frame = None;
                 *gl_mirror = None;
             }
@@ -1409,9 +1285,842 @@ impl Drop for VideoStream {
     }
 }
 
+/// Active decoding backend inside a [`VideoStream`].
+enum StreamBackend {
+    Mpv(Box<MpvBackend>),
+    #[cfg(feature = "vulkan-video")]
+    Vulkan(Box<VulkanBackend>),
+}
+
+/// One active consumer holding a [`VideoStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    key: u64,
+    paused: bool,
+    /// `true` for video wallpapers; `false` for scene video textures (which stay silent).
+    heard: bool,
+}
+
+/// Computes whether audio decoding should currently be enabled for `holders`.
+///
+/// While the whole stream is paused (`all_paused == true`), preserves a paused audio
+/// companion/track if any heard holder exists so single-output unpause is instant.
+/// While the stream is actively running (`all_paused == false`), enables audio only when
+/// at least one *unpaused* heard holder exists so a paused video wallpaper never leaks
+/// sound when an unpaused silent scene embeds the same video file.
+fn effective_audio_enabled(
+    holders: &[Holder],
+    opened_heard: bool,
+    all_paused: bool,
+    audio: bool,
+    volume: f32,
+) -> bool {
+    if !audio || !volume.is_finite() || volume <= 0.0 {
+        return false;
+    }
+    if holders.is_empty() {
+        return opened_heard;
+    }
+    if all_paused { holders.iter().any(|h| h.heard) } else { holders.iter().any(|h| h.heard && !h.paused) }
+}
+
+/// A playing video and its current frame (zero-copy Vulkan DMA-BUF texture, libmpv GL
+/// texture, or 64-byte-aligned CPU `bgr0` buffer).
+pub struct VideoStream {
+    backend: StreamBackend,
+    #[cfg(feature = "vulkan-video")]
+    path: PathBuf,
+    #[cfg(feature = "vulkan-video")]
+    gl: Option<Gl>,
+    #[cfg(feature = "vulkan-video")]
+    waker: Option<Waker>,
+    #[cfg(feature = "vulkan-video")]
+    options: VideoOptions,
+    /// Who holds the stream, whether each wants it paused, and whether each wants audio.
+    holders: Vec<Holder>,
+    /// Whether this stream was opened for an audible holder before its first `join*`.
+    opened_heard: bool,
+    paused: bool,
+    audio: bool,
+    volume: f32,
+    #[cfg(feature = "vulkan-video")]
+    rate: f32,
+    #[cfg(feature = "vulkan-video")]
+    max_width: u32,
+    #[cfg(feature = "vulkan-video")]
+    target_fps: f64,
+    /// Counts the frames rendered so far; never resets across backend swaps.
+    serial: u64,
+    #[cfg(feature = "vulkan-video")]
+    vk_pool: Option<Rc<RefCell<VulkanDevicePool>>>,
+}
+
+impl VideoStream {
+    /// Starts playing `path` in a loop on `gl`. When `gl` is a software rasterizer
+    /// (`llvmpipe`), frames are rendered with libmpv's software backend (`zimg`/SIMD)
+    /// and uploaded into a GL texture rather than running mpv's GLSL YUV pipeline on CPU.
+    pub fn open(
+        gl: &Gl,
+        path: &Path,
+        options: &VideoOptions,
+        waker: Option<Waker>,
+    ) -> Result<Self, VideoError> {
+        #[cfg(feature = "vulkan-video")]
+        let vk_pool = Rc::new(RefCell::new(VulkanDevicePool::new()));
+        Self::open_with_hub(
+            gl,
+            path,
+            options,
+            waker,
+            options.audio,
+            #[cfg(feature = "vulkan-video")]
+            &vk_pool,
+        )
+    }
+
+    pub(crate) fn open_with_hub(
+        gl: &Gl,
+        path: &Path,
+        options: &VideoOptions,
+        waker: Option<Waker>,
+        heard: bool,
+        #[cfg(feature = "vulkan-video")] vk_pool: &Rc<RefCell<VulkanDevicePool>>,
+    ) -> Result<Self, VideoError> {
+        let software = is_software_gl(gl);
+        let initial_audio = options.audio && options.volume > 0.0 && heard;
+        let effective_opts = VideoOptions { audio: initial_audio, ..options.clone() };
+
+        #[cfg(feature = "vulkan-video")]
+        let mut backend: Option<StreamBackend> = None;
+        #[cfg(feature = "vulkan-video")]
+        if !software && effective_opts.hardware_decode {
+            match VulkanBackend::open(gl, vk_pool, path, &effective_opts, waker.clone(), 0.0, 1.0, false) {
+                Ok(vk) => backend = Some(StreamBackend::Vulkan(Box::new(vk))),
+                Err(reason) => {
+                    log::debug!(
+                        "vulkan video unavailable for {} ({reason}); using software decode",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        let backend = {
+            #[cfg(feature = "vulkan-video")]
+            {
+                match backend {
+                    Some(vk) => vk,
+                    None => StreamBackend::Mpv(Box::new(MpvBackend::open_inner(
+                        Some(gl),
+                        software,
+                        path,
+                        &effective_opts,
+                        waker.clone(),
+                        0.0,
+                        1.0,
+                        false,
+                    )?)),
+                }
+            }
+            #[cfg(not(feature = "vulkan-video"))]
+            {
+                StreamBackend::Mpv(Box::new(MpvBackend::open_inner(
+                    Some(gl),
+                    software,
+                    path,
+                    &effective_opts,
+                    waker.clone(),
+                    0.0,
+                    1.0,
+                    false,
+                )?))
+            }
+        };
+
+        Ok(Self {
+            backend,
+            #[cfg(feature = "vulkan-video")]
+            path: path.to_owned(),
+            #[cfg(feature = "vulkan-video")]
+            gl: Some(gl.clone()),
+            #[cfg(feature = "vulkan-video")]
+            waker,
+            #[cfg(feature = "vulkan-video")]
+            options: effective_opts,
+            holders: Vec::new(),
+            opened_heard: heard,
+            paused: false,
+            audio: initial_audio,
+            volume: options.volume.clamp(0.0, 100.0),
+            #[cfg(feature = "vulkan-video")]
+            rate: 1.0,
+            #[cfg(feature = "vulkan-video")]
+            max_width: options.max_width,
+            #[cfg(feature = "vulkan-video")]
+            target_fps: 0.0,
+            serial: 0,
+            #[cfg(feature = "vulkan-video")]
+            vk_pool: Some(vk_pool.clone()),
+        })
+    }
+
+    /// Starts playing `path` in a loop with `MPV_RENDER_API_TYPE_SW` directly into
+    /// CPU memory (`bgr0` / `WL_SHM_FORMAT_XRGB8888`), creating no OpenGL or EGL context.
+    pub fn open_sw(path: &Path, options: &VideoOptions, waker: Option<Waker>) -> Result<Self, VideoError> {
+        let mpv = MpvBackend::open_inner(None, true, path, options, waker.clone(), 0.0, 1.0, false)?;
+        Ok(Self {
+            backend: StreamBackend::Mpv(Box::new(mpv)),
+            #[cfg(feature = "vulkan-video")]
+            path: path.to_owned(),
+            #[cfg(feature = "vulkan-video")]
+            gl: None,
+            #[cfg(feature = "vulkan-video")]
+            waker,
+            #[cfg(feature = "vulkan-video")]
+            options: options.clone(),
+            holders: Vec::new(),
+            opened_heard: options.audio,
+            paused: false,
+            audio: options.audio && options.volume > 0.0,
+            volume: options.volume.clamp(0.0, 100.0),
+            #[cfg(feature = "vulkan-video")]
+            rate: 1.0,
+            #[cfg(feature = "vulkan-video")]
+            max_width: options.max_width,
+            #[cfg(feature = "vulkan-video")]
+            target_fps: 0.0,
+            serial: 0,
+            #[cfg(feature = "vulkan-video")]
+            vk_pool: None,
+        })
+    }
+
+    /// Whether this stream uses libmpv's software (`MPV_RENDER_API_TYPE_SW`) backend.
+    pub fn is_software(&self) -> bool {
+        matches!(&self.backend, StreamBackend::Mpv(mpv) if mpv.is_software())
+    }
+
+    /// Whether this stream currently decodes on the GPU via Vulkan Video.
+    pub fn is_hardware(&self) -> bool {
+        #[cfg(feature = "vulkan-video")]
+        {
+            matches!(self.backend, StreamBackend::Vulkan(_))
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            false
+        }
+    }
+
+    /// Whether direct-to-FBO libmpv rendering applies to this stream.
+    ///
+    /// Vulkan Video already exposes a zero-copy `GL_TEXTURE_2D` backed by DMA-BUF, so
+    /// single-output drawing uses the standard quad path with zero intermediate FBO.
+    pub(crate) fn supports_direct_render(&self) -> bool {
+        matches!(&self.backend, StreamBackend::Mpv(mpv) if !mpv.is_software())
+    }
+
+    /// Whether any active holder wants this stream's soundtrack heard.
+    pub(crate) fn has_heard_holders(&self) -> bool {
+        if self.holders.is_empty() {
+            self.opened_heard
+        } else {
+            self.holders.iter().any(|holder| holder.heard)
+        }
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    fn current_options(&self) -> VideoOptions {
+        VideoOptions {
+            hardware_decode: self.options.hardware_decode,
+            max_width: self.max_width,
+            audio: effective_audio_enabled(
+                &self.holders,
+                self.opened_heard,
+                self.paused,
+                self.audio,
+                self.volume,
+            ),
+            volume: self.volume,
+            decode_threads: self.options.decode_threads,
+        }
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    fn fallback_vulkan_to_mpv(&mut self, reason: &str) -> bool {
+        let start_secs = match &self.backend {
+            StreamBackend::Vulkan(vk) => vk.current_pos(),
+            StreamBackend::Mpv(_) => return false,
+        };
+        let Some(gl) = self.gl.clone() else {
+            if let StreamBackend::Vulkan(vk) = &mut self.backend {
+                vk.mark_ended();
+            }
+            return false;
+        };
+        let opts = self.current_options();
+        log::info!("vulkan video falling back to software decode for {} ({reason})", self.path.display());
+        match MpvBackend::open_inner(
+            Some(&gl),
+            is_software_gl(&gl),
+            &self.path,
+            &opts,
+            self.waker.clone(),
+            start_secs,
+            self.rate,
+            self.paused,
+        ) {
+            Ok(mut mpv) => {
+                if self.target_fps > 0.0 {
+                    mpv.set_target_fps(self.target_fps, self.serial);
+                }
+                // Replacing `self.backend` drops `VulkanBackend`, running
+                // `release_for_device_destroy` and destroying idle VkDevice+VkInstance.
+                self.backend = StreamBackend::Mpv(Box::new(mpv));
+                true
+            }
+            Err(error) => {
+                log::warn!("software fallback for {} failed: {error}", self.path.display());
+                // Mark the stream ended and tear down the failed Vulkan session so
+                // `poll_all()` / `Wallpaper::failure()` never spin forever.
+                if let StreamBackend::Vulkan(vk) = &mut self.backend {
+                    vk.mark_ended();
+                }
+                false
+            }
+        }
+    }
+
+    /// Switches this GPU stream live between Vulkan Video and zero-CUDA software decode.
+    ///
+    /// Returns `true` if the stream is now using hardware decode.
+    pub(crate) fn set_hardware_decode(&mut self, enable: bool) -> bool {
+        #[cfg(feature = "vulkan-video")]
+        {
+            self.options.hardware_decode = enable;
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        let _ = enable;
+        if self.is_software() {
+            return false;
+        }
+        #[cfg(feature = "vulkan-video")]
+        {
+            let Some(gl) = self.gl.clone() else { return false };
+            if enable {
+                if matches!(self.backend, StreamBackend::Vulkan(_)) {
+                    return true;
+                }
+                let Some(vk_pool) = self.vk_pool.clone() else { return false };
+                let pos = match &self.backend {
+                    StreamBackend::Mpv(mpv) => mpv.current_pos(),
+                    StreamBackend::Vulkan(vk) => vk.current_pos(),
+                };
+                let opts = self.current_options();
+                match VulkanBackend::open(
+                    &gl,
+                    &vk_pool,
+                    &self.path,
+                    &opts,
+                    self.waker.clone(),
+                    pos,
+                    self.rate,
+                    self.paused,
+                ) {
+                    Ok(vk) => {
+                        self.backend = StreamBackend::Vulkan(Box::new(vk));
+                        return true;
+                    }
+                    Err(reason) => {
+                        log::debug!(
+                            "live vulkan video switch skipped for {} ({reason})",
+                            self.path.display()
+                        );
+                        return false;
+                    }
+                }
+            } else if matches!(self.backend, StreamBackend::Vulkan(_)) {
+                let _ = self.fallback_vulkan_to_mpv("hardware decode disabled");
+            }
+        }
+        self.is_hardware()
+    }
+
+    /// Reads all queued backend events without blocking so queues stay empty while paused.
+    pub fn drain_events(&mut self) {
+        #[cfg(feature = "vulkan-video")]
+        let fallback = match &mut self.backend {
+            StreamBackend::Mpv(mpv) => {
+                mpv.drain_events();
+                None
+            }
+            StreamBackend::Vulkan(vk) => {
+                vk.drain_events();
+                vk.take_fallback_reason()
+            }
+        };
+        #[cfg(feature = "vulkan-video")]
+        if let Some(reason) = fallback {
+            let _ = self.fallback_vulkan_to_mpv(&reason);
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.drain_events(),
+        }
+    }
+
+    pub(crate) fn direct_fill_ready(&self, fill: Fill) -> bool {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.direct_fill_ready(fill),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => false,
+        }
+    }
+
+    pub(crate) fn sync_mpv_fill(&mut self, fill: Fill) {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.sync_mpv_fill(fill),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => {}
+        }
+    }
+
+    /// Sets the output FPS cap used to opportunistically drop non-reference B-frames
+    /// (`vd-lavc-skipframe=nonref`) on high-FPS software streams (`0.0` = uncapped).
+    pub fn set_target_fps(&mut self, max_fps: f64) {
+        let max_fps = if max_fps.is_finite() && max_fps > 0.0 { max_fps } else { 0.0 };
+        #[cfg(feature = "vulkan-video")]
+        {
+            self.target_fps = max_fps;
+        }
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.set_target_fps(max_fps, self.serial),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => {}
+        }
+    }
+
+    /// Renders directly into `to` (`None` for the default framebuffer) with `FLIP_Y = 1`,
+    /// avoiding an intermediate offscreen [`Target`] for single-output libmpv GL video without
+    /// custom zoom/shift framing.
+    pub fn render_direct_to(
+        &mut self,
+        to: Option<glow::Framebuffer>,
+        size: (u32, u32),
+        fill: Fill,
+        force: bool,
+    ) -> bool {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => {
+                let (drew, updated) = mpv.render_direct_to(to, size, fill, force, self.serial);
+                if drew && updated {
+                    self.serial += 1;
+                }
+                drew
+            }
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => false,
+        }
+    }
+
+    /// Polls a software stream for an available frame without allocating a [`CpuFrame`].
+    pub fn prepare_sw(&mut self, force: bool) -> Option<((u32, u32), bool)> {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.prepare_sw(force, self.serial),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => None,
+        }
+    }
+
+    /// Renders the current software video frame (`bgr0`) directly into `dst` (e.g. a
+    /// 64-byte-aligned `wl_shm` backbuffer), eliminating an intermediate [`CpuFrame`].
+    pub fn render_sw_into(&mut self, dst: &mut [u8], width: u32, height: u32, stride: usize) -> bool {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => {
+                let ok = mpv.render_sw_into(dst, width, height, stride);
+                if ok {
+                    self.serial += 1;
+                }
+                ok
+            }
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => false,
+        }
+    }
+
+    /// Draws the newest frame into the texture or CPU buffer if there is one. Returns
+    /// whether the frame changed. Call once a frame on the render thread.
+    pub fn poll(&mut self) -> bool {
+        self.poll_or_redraw(false)
+    }
+
+    /// Like [`poll`](Self::poll), and when `force` is `true` also redraws the last frame
+    /// if its buffer was evicted (e.g. after [`trim_paused`](Self::trim_paused)) or resized.
+    pub fn poll_or_redraw(&mut self, force: bool) -> bool {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => {
+                if mpv.poll_or_redraw(force, self.serial) {
+                    self.serial += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => {
+                let updated = vk.poll_or_redraw(force);
+                if let Some(reason) = vk.take_fallback_reason() {
+                    if self.fallback_vulkan_to_mpv(&reason) {
+                        return self.poll_or_redraw(force);
+                    }
+                    return false;
+                }
+                if updated {
+                    self.serial += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// How many frames have been drawn so far: holders compare it to know a new one came.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Number of active holders sharing this stream.
+    pub fn holder_count(&self) -> usize {
+        self.holders.len()
+    }
+
+    /// Whether the decoder has announced a new frame that has not yet been rendered.
+    pub fn has_fresh_frame(&self) -> bool {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.has_fresh_frame(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.has_fresh_frame(),
+        }
+    }
+
+    /// Whether a frame is currently held in memory (GPU texture or CPU buffer).
+    pub fn has_frame(&self) -> bool {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.has_frame(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.has_frame(),
+        }
+    }
+
+    /// The current frame as a GPU texture, once there is one.
+    pub fn texture(&self) -> Option<&Texture> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.texture(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.texture(),
+        }
+    }
+
+    /// Ensures the current frame is available as a texture on `gl` and returns it.
+    pub fn ensure_gl_texture(&mut self, gl: &Gl) -> Option<&Texture> {
+        #[cfg(feature = "vulkan-video")]
+        if matches!(&self.backend, StreamBackend::Vulkan(vk) if !vk.has_frame()) && self.serial > 0 {
+            let _ = self.poll_or_redraw(true);
+        }
+        let serial = self.serial;
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.ensure_gl_texture(gl, serial),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.texture(),
+        }
+    }
+
+    /// Detaches any lazily attached GL context and mirror texture from a software stream.
+    pub fn detach_gl(&mut self) {
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.detach_gl(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => {}
+        }
+    }
+
+    /// The current CPU `bgr0` frame, for software-rendered streams.
+    pub fn cpu_frame(&self) -> Option<&CpuFrame> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.cpu_frame(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => None,
+        }
+    }
+
+    /// Bytes currently held in CPU frame memory for this stream.
+    pub fn cpu_bytes(&self) -> u64 {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.cpu_bytes(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => 0,
+        }
+    }
+
+    /// The size frames are currently stored at; `None` before the first frame or while trimmed.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.size(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.size(),
+        }
+    }
+
+    /// The video's announced display dimensions (`dwidth`, `dheight`), before `max_width` capping.
+    pub fn native_size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.native_size(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.native_size(),
+        }
+    }
+
+    /// The rendered frame dimensions after applying `max_width` to [`native_size`](Self::native_size).
+    pub fn target_size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.target_size(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.target_size(),
+        }
+    }
+
+    /// Updates the maximum frame width; takes effect on the next frame or forced redraw.
+    pub fn set_max_width(&mut self, max_width: u32) {
+        #[cfg(feature = "vulkan-video")]
+        {
+            self.max_width = max_width;
+        }
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.set_max_width(max_width),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.set_max_width(max_width),
+        }
+    }
+
+    /// Whether the file stopped and will not play again (it could not be read).
+    pub fn ended(&self) -> bool {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.ended,
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.ended(),
+        }
+    }
+
+    /// Whether all holders currently want this stream paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Frees this stream's rendered frame buffers (and Vulkan Video session/DPB/runtime
+    /// when idle) while paused. Returns `true` if memory was freed.
+    pub fn trim_paused(&mut self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.trim_paused(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.trim_paused(),
+        }
+    }
+
+    /// The width of the video as stored in its file, when known.
+    pub fn source_width(&self) -> Option<u32> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.source_width(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.source_width(),
+        }
+    }
+
+    /// Carries on from the same moment in another file: a cheaper copy of the same video.
+    ///
+    /// When `hardware_decode` is enabled on a GPU stream, attempts to upgrade a fallback
+    /// `Mpv` stream into `Vulkan` if the transcoded copy now fits hardware capabilities.
+    pub fn switch_to(&mut self, path: &Path) {
+        #[cfg(feature = "vulkan-video")]
+        {
+            self.path = path.to_owned();
+        }
+        #[cfg(feature = "vulkan-video")]
+        if !self.is_software()
+            && self.options.hardware_decode
+            && let (Some(gl), Some(vk_pool)) = (self.gl.clone(), self.vk_pool.clone())
+        {
+            let pos = match &self.backend {
+                StreamBackend::Mpv(mpv) => mpv.current_pos(),
+                StreamBackend::Vulkan(vk) => vk.current_pos(),
+            };
+            let opts = self.current_options();
+            match VulkanBackend::open(
+                &gl,
+                &vk_pool,
+                path,
+                &opts,
+                self.waker.clone(),
+                pos,
+                self.rate,
+                self.paused,
+            ) {
+                Ok(vk) => {
+                    self.backend = StreamBackend::Vulkan(Box::new(vk));
+                    return;
+                }
+                Err(reason) => {
+                    log::debug!("vulkan video switch_to {} skipped ({reason})", path.display());
+                    if matches!(self.backend, StreamBackend::Vulkan(_)) {
+                        let _ = self.fallback_vulkan_to_mpv(&reason);
+                        return;
+                    }
+                }
+            }
+        }
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.switch_to(path),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => {}
+        }
+    }
+
+    /// The video's frame rate, when known.
+    pub fn frame_rate(&self) -> Option<f64> {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.frame_rate(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.frame_rate(),
+        }
+    }
+
+    /// Registers a silent holder (e.g. a scene video texture) and returns its key.
+    pub fn join(&mut self) -> u64 {
+        self.join_with(false)
+    }
+
+    /// Registers an audible holder (a video wallpaper) and returns its key.
+    pub(crate) fn join_heard(&mut self) -> u64 {
+        self.join_with(true)
+    }
+
+    fn join_with(&mut self, heard: bool) -> u64 {
+        let key = self.holders.iter().map(|h| h.key + 1).max().unwrap_or(1);
+        self.holders.push(Holder { key, paused: false, heard });
+        self.apply_pause();
+        self.apply_audio();
+        key
+    }
+
+    /// Removes a holder, pausing or silencing the stream if no matching holders remain.
+    pub fn leave(&mut self, key: u64) {
+        self.holders.retain(|h| h.key != key);
+        self.apply_pause();
+        if !self.has_heard_holders() && self.audio {
+            self.audio = false;
+        }
+        self.apply_audio();
+    }
+
+    /// Says whether one holder wants the video paused. It pauses only when all do:
+    /// freezing one output must not freeze the video on another.
+    pub fn hold_paused(&mut self, key: u64, paused: bool) {
+        if let Some(holder) = self.holders.iter_mut().find(|h| h.key == key) {
+            holder.paused = paused;
+        }
+        self.apply_pause();
+        self.apply_audio();
+    }
+
+    fn apply_pause(&mut self) {
+        let paused = !self.holders.is_empty() && self.holders.iter().all(|h| h.paused);
+        if paused != self.paused {
+            self.paused = paused;
+            match &mut self.backend {
+                StreamBackend::Mpv(mpv) => mpv.set_paused(paused),
+                #[cfg(feature = "vulkan-video")]
+                StreamBackend::Vulkan(vk) => vk.set_paused(paused),
+            }
+        }
+    }
+
+    fn apply_audio(&mut self) {
+        let on =
+            effective_audio_enabled(&self.holders, self.opened_heard, self.paused, self.audio, self.volume);
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.set_audio(on),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.set_audio(on),
+        }
+    }
+
+    /// Sets the volume, 0 to 100.
+    pub fn set_volume(&mut self, volume: f32) {
+        let clamped = if volume.is_finite() { volume.clamp(0.0, 100.0) } else { 0.0 };
+        self.volume = clamped;
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.set_volume(clamped),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.set_volume(clamped),
+        }
+        self.apply_audio();
+    }
+
+    /// Switches the sound track on or off. Off, it is not decoded at all.
+    pub fn set_audio(&mut self, on: bool) {
+        self.audio = on && self.has_heard_holders();
+        self.apply_audio();
+    }
+
+    /// Plays faster or slower; 1 is normal.
+    pub fn set_speed(&mut self, speed: f32) {
+        let clamped = if speed.is_finite() { speed.clamp(0.01, 100.0) } else { 1.0 };
+        #[cfg(feature = "vulkan-video")]
+        {
+            self.rate = clamped;
+        }
+        match &mut self.backend {
+            StreamBackend::Mpv(mpv) => mpv.set_speed(clamped),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.set_speed(clamped),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpv_backend_forces_zero_cuda_settings() {
+        assert_eq!(MPV_HWDEC, "no");
+        assert_eq!(MPV_GPU_HWDEC_INTEROP, "no");
+    }
+
+    #[test]
+    fn shared_video_silences_audio_when_heard_holder_pauses_under_active_scene() {
+        let video_active = Holder { key: 1, paused: false, heard: true };
+        let video_paused = Holder { key: 1, paused: true, heard: true };
+        let scene_active = Holder { key: 2, paused: false, heard: false };
+        let scene_paused = Holder { key: 2, paused: true, heard: false };
+
+        // Video monitor + scene both playing -> audio stays on.
+        assert!(effective_audio_enabled(&[video_active, scene_active], true, false, true, 50.0));
+        // Video monitor paused while silent scene keeps stream running -> audio MUST silence.
+        assert!(!effective_audio_enabled(&[video_paused, scene_active], true, false, true, 50.0));
+        // Single-output video monitor paused (whole stream paused) -> keep paused companion alive.
+        assert!(effective_audio_enabled(&[video_paused], true, true, true, 50.0));
+        // Both video monitor and scene paused (whole stream paused) -> keep paused companion alive.
+        assert!(effective_audio_enabled(&[video_paused, scene_paused], true, true, true, 50.0));
+        // Scene-only -> always silent.
+        assert!(!effective_audio_enabled(&[scene_active], false, false, true, 50.0));
+        // Muted or zero volume -> always silent.
+        assert!(!effective_audio_enabled(&[video_active], true, false, false, 50.0));
+        assert!(!effective_audio_enabled(&[video_active], true, false, true, 0.0));
+    }
 
     #[test]
     fn cpu_frame_pointer_and_stride_are_64_byte_aligned() {
@@ -1504,9 +2213,21 @@ mod tests {
         let opts = VideoOptions { max_width: 320, decode_threads: 2, ..VideoOptions::default() };
         let Ok(mut stream) = VideoStream::open_sw(&video_path, &opts, None) else { return };
         assert!(stream.is_software());
+        assert!(!stream.is_hardware());
         assert_eq!(stream.holder_count(), 0);
         let key = stream.join();
         assert_eq!(stream.holder_count(), 1);
+        assert!(!stream.has_heard_holders());
+
+        // Adding a heard holder enables audio eligibility; removing it revokes audio immediately.
+        let heard_key = stream.join_heard();
+        assert!(stream.has_heard_holders());
+        stream.set_volume(50.0);
+        stream.set_audio(true);
+        assert!(stream.audio);
+        stream.leave(heard_key);
+        assert!(!stream.has_heard_holders());
+        assert!(!stream.audio, "dropping the last heard holder must silence the shared stream");
 
         // Wait up to 3s for Frame 0 decode via SW backend (0 GL/GPU).
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1555,7 +2276,11 @@ mod tests {
         assert!(stream.is_paused());
         // Setting target_fps while paused must not activate skipframe until resumed.
         stream.set_target_fps(15.0);
-        assert_eq!(stream.skipframe_state, SkipFrameState::Inactive);
+        match &stream.backend {
+            StreamBackend::Mpv(mpv) => assert_eq!(mpv.skipframe_state, SkipFrameState::Inactive),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(_) => panic!("expected software mpv backend"),
+        }
         let _ = stream.trim_paused();
         assert_eq!(stream.size(), None);
         assert!(!stream.has_frame());

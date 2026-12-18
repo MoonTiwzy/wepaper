@@ -311,12 +311,21 @@ impl Wallpaper {
     }
 
     /// Switches the wallpaper's own sound on or off and sets its volume (0 to 100).
-    /// Whether a video's track is decoded at all follows the engine's video settings;
-    /// how loud this video is, is set here.
+    /// When `on` is `false` or `volume <= 0.0`, audio decoding on a video stream is also
+    /// switched off so muted or zero-volume outputs do not keep an audio decoder alive.
     pub fn set_sound(&mut self, on: bool, volume: f32) {
         match self {
             Wallpaper::Scene(scene) => scene.set_sound(on, volume),
-            Wallpaper::Video(video) => video.set_volume(if on { volume } else { 0.0 }),
+            Wallpaper::Video(video) => {
+                let audible = on && volume.is_finite() && volume > 0.0;
+                if audible {
+                    video.set_volume(volume);
+                    video.set_audio(true);
+                } else {
+                    video.set_audio(false);
+                    video.set_volume(0.0);
+                }
+            }
         }
     }
 

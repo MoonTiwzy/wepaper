@@ -6,6 +6,7 @@
 //! current on the calling thread, which the single render thread guarantees.
 
 mod context;
+mod dmabuf;
 mod egl;
 mod mesh;
 mod program;
@@ -13,6 +14,11 @@ mod target;
 mod texture;
 
 pub use context::{Blend, Caps, Depth, Gl, GpuError, Memory, MemoryClass};
+pub use dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmaBufDesc, DmaBufPlane, DmaBufTextureCache, DrmDeviceId,
+    MAX_CACHED_BUFFERS, drm_fourcc, is_opaque_fourcc,
+};
 pub use egl::{Context, Surface};
 pub use mesh::Mesh;
 pub use program::{ATTRIBUTES, CompiledShader, Program, ProgramError, Uniform};

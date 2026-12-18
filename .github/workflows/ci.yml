@@ -20,7 +20,7 @@ jobs:
       - name: Wayland and EGL headers
         run: sudo apt-get update && sudo apt-get install -y libwayland-dev libegl-dev
       - name: Format
-        run: cargo fmt --all --check
+        run: cargo fmt -p wepaper -p wepaper-engine -p wepaper-ipc -p wepaper-json -p wepaper-web -- --check
       - name: Lint
         run: cargo clippy --workspace --exclude wepaper-web --all-targets -- -D warnings
       - name: Test

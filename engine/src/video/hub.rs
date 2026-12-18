@@ -9,6 +9,8 @@ use crate::gpu::Gl;
 
 use super::stream::{VideoError, VideoOptions, VideoStream, Waker, is_software_gl};
 use super::transcode::{self, Job, Limits};
+#[cfg(feature = "vulkan-video")]
+use super::vulkan::VulkanDevicePool;
 
 /// A stream that several outputs and scenes may be showing.
 pub type SharedVideo = Rc<RefCell<VideoStream>>;
@@ -16,11 +18,12 @@ pub type SharedVideo = Rc<RefCell<VideoStream>>;
 /// A stream and what is known about making it cheaper.
 struct Playing {
     stream: Weak<RefCell<VideoStream>>,
-    /// The file it plays is already within the limits, or cannot be made so.
+    /// The file it plays is already within the limits, hardware-decoded, or cannot be made cheaper.
     settled: bool,
+    /// Whether this stream was last observed decoding on GPU hardware (used to reset `settled`
+    /// after a mid-stream Vulkan -> software fallback so `optimise()` can still transcode it).
+    was_hardware: bool,
     job: Option<Job>,
-    /// Somebody who holds it wants its sound track heard.
-    heard: bool,
 }
 
 /// Hands out streams, the same one to everybody who asks for the same file.
@@ -28,6 +31,9 @@ pub struct VideoHub {
     gl: Option<Gl>,
     streams: HashMap<PathBuf, Playing>,
     waker: Option<Waker>,
+    /// Lazy shared Vulkan instance + device pool; torn down to 0 MiB when 0 streams are active.
+    #[cfg(feature = "vulkan-video")]
+    vk_pool: Rc<RefCell<VulkanDevicePool>>,
     /// Videos over these are re-encoded into `cache`.
     pub limits: Limits,
     /// Where cheaper copies are kept; `None` keeps none.
@@ -45,6 +51,8 @@ impl VideoHub {
             gl: Some(gl.clone()),
             streams: HashMap::new(),
             waker: Waker::new().ok(),
+            #[cfg(feature = "vulkan-video")]
+            vk_pool: Rc::new(RefCell::new(VulkanDevicePool::new())),
             limits: Limits { max_width: 0, max_fps: 0.0 },
             cache: None,
             options: VideoOptions::default(),
@@ -58,6 +66,8 @@ impl VideoHub {
             gl: None,
             streams: HashMap::new(),
             waker: Waker::new().ok(),
+            #[cfg(feature = "vulkan-video")]
+            vk_pool: Rc::new(RefCell::new(VulkanDevicePool::new())),
             limits: Limits { max_width: 0, max_fps: 0.0 },
             cache: None,
             options: VideoOptions { decode_threads: 0, ..VideoOptions::default() },
@@ -82,9 +92,13 @@ impl VideoHub {
         if let Some(playing) = self.streams.get_mut(&key)
             && let Some(stream) = playing.stream.upgrade()
         {
-            if heard && !playing.heard {
-                playing.heard = true;
-                stream.borrow().set_audio(sounds(self.options.audio && self.options.volume > 0.0, true));
+            if heard {
+                let mut stream_ref = stream.borrow_mut();
+                let audible = sounds(self.options.audio && self.options.volume > 0.0, true);
+                if audible {
+                    stream_ref.set_volume(self.options.volume);
+                    stream_ref.set_audio(true);
+                }
             }
             return Ok(stream);
         }
@@ -97,19 +111,56 @@ impl VideoHub {
         let options = VideoOptions { audio, ..self.options.clone() };
         let source = copy.as_deref().unwrap_or(&key);
         let mut opened = match &self.gl {
-            Some(gl) => VideoStream::open(gl, source, &options, self.waker.clone())?,
+            Some(gl) => VideoStream::open_with_hub(
+                gl,
+                source,
+                &options,
+                self.waker.clone(),
+                heard,
+                #[cfg(feature = "vulkan-video")]
+                &self.vk_pool,
+            )?,
             None => VideoStream::open_sw(source, &options, self.waker.clone())?,
         };
         if self.target_fps > 0.0 {
             opened.set_target_fps(self.target_fps);
         }
+        // Skip background ffmpeg transcode while fixed-function Vulkan Video is active.
+        let is_hw = opened.is_hardware();
+        let settled = copy.is_some() || is_hw;
         let stream = Rc::new(RefCell::new(opened));
         self.sweep();
-        self.streams.insert(
-            key,
-            Playing { stream: Rc::downgrade(&stream), settled: copy.is_some(), job: None, heard },
-        );
+        self.streams
+            .insert(key, Playing { stream: Rc::downgrade(&stream), settled, was_hardware: is_hw, job: None });
         Ok(stream)
+    }
+
+    /// Toggles GPU hardware video decoding live across existing streams and future opens.
+    ///
+    /// Has no effect on pure-CPU software hubs (which never touch Vulkan or GPU devices).
+    pub fn set_hardware_decode(&mut self, enable: bool) {
+        let effective = enable && !self.is_software();
+        let changed = self.options.hardware_decode != effective;
+        self.options.hardware_decode = effective;
+        if !changed || self.is_software() {
+            return;
+        }
+        self.sweep();
+        for playing in self.streams.values_mut() {
+            let Some(stream) = playing.stream.upgrade() else { continue };
+            let now_hw = stream.borrow_mut().set_hardware_decode(effective);
+            playing.was_hardware = now_hw;
+            if now_hw {
+                playing.settled = true;
+                playing.job = None;
+            } else if !effective {
+                playing.settled = false;
+            }
+        }
+        #[cfg(feature = "vulkan-video")]
+        if !effective {
+            self.vk_pool.borrow_mut().destroy_if_idle();
+        }
     }
 
     /// Updates transcode `limits` and render `max_width` live across active streams.
@@ -118,10 +169,13 @@ impl VideoHub {
         let limits_changed = self.limits != limits;
         self.limits = limits;
         for playing in self.streams.values_mut() {
+            let mut is_hw = false;
             if let Some(stream) = playing.stream.upgrade() {
-                stream.borrow_mut().set_max_width(max_width);
+                let mut stream = stream.borrow_mut();
+                stream.set_max_width(max_width);
+                is_hw = stream.is_hardware();
             }
-            if limits_changed {
+            if limits_changed && !is_hw {
                 playing.settled = false;
                 playing.job = None;
             }
@@ -167,10 +221,13 @@ impl VideoHub {
     /// Drops dead stream entries and stops any abandoned background re-encode immediately.
     pub fn sweep(&mut self) {
         self.streams.retain(|_, playing| playing.stream.strong_count() > 0);
+        #[cfg(feature = "vulkan-video")]
+        self.vk_pool.borrow_mut().destroy_if_idle();
     }
 
-    /// Evicts rendered frame buffers (GPU FBO targets or CPU frames) on all paused streams.
-    /// Returns how many streams freed memory.
+    /// Evicts rendered frame buffers (GPU FBO targets, Vulkan Video sessions/DPB, or CPU
+    /// frames) on all paused streams, and tears down the shared Vulkan device/instance when
+    /// zero active Vulkan streams remain. Returns how many streams freed memory.
     pub fn trim_paused(&mut self) -> usize {
         self.sweep();
         let mut freed = 0;
@@ -181,10 +238,12 @@ impl VideoHub {
                 freed += 1;
             }
         }
+        #[cfg(feature = "vulkan-video")]
+        self.vk_pool.borrow_mut().destroy_if_idle();
         freed
     }
 
-    /// Drains pending libmpv events across all active streams (keeps paused queues empty).
+    /// Drains pending decoder events across all active streams (keeps paused queues empty).
     pub fn drain_events(&mut self) {
         for playing in self.streams.values() {
             if let Some(stream) = playing.stream.upgrade() {
@@ -202,9 +261,9 @@ impl VideoHub {
             .sum()
     }
 
-    /// Looks after the cheaper copies: starts re-encoding videos that turned out
-    /// to be over the limits, and moves streams onto copies that are ready. Call
-    /// now and then; returns how many videos are being re-encoded.
+    /// Looks after the cheaper copies: starts re-encoding software-decoded videos that
+    /// turned out to be over the limits, and moves streams onto copies that are ready.
+    /// Hardware-decoded Vulkan Video streams skip background re-encoding.
     pub fn optimise(&mut self) -> usize {
         let Some(dir) = self.cache.clone() else { return 0 };
         let limits = self.limits;
@@ -214,12 +273,24 @@ impl VideoHub {
         self.sweep();
         for (source, playing) in &mut self.streams {
             let Some(stream) = playing.stream.upgrade() else { continue };
+            let is_hw = stream.borrow().is_hardware();
+            if is_hw {
+                playing.was_hardware = true;
+                playing.settled = true;
+                playing.job = None;
+                continue;
+            }
+            // Mid-stream fallback from Vulkan Video to software decode makes this stream
+            // eligible for background transcode (and potential re-upgrade via `switch_to`).
+            reconcile_fallback_settled(&mut playing.was_hardware, &mut playing.settled, is_hw);
             if let Some(job) = &playing.job {
                 match job.finished() {
                     None => running += 1,
                     Some(ok) => {
                         if ok {
-                            stream.borrow_mut().switch_to(&job.target);
+                            let mut s = stream.borrow_mut();
+                            s.switch_to(&job.target);
+                            playing.was_hardware = s.is_hardware();
                             log::info!("{} now plays from its optimised copy", source.display());
                         }
                         playing.job = None;
@@ -240,7 +311,9 @@ impl VideoHub {
             if limits.exceeded_by(width, fps) {
                 let cached = transcode::cached_path(&dir, source, limits);
                 if cached.is_file() {
-                    stream.borrow_mut().switch_to(&cached);
+                    let mut s = stream.borrow_mut();
+                    s.switch_to(&cached);
+                    playing.was_hardware = s.is_hardware();
                     log::info!("{} now plays from its optimised copy", source.display());
                     continue;
                 }
@@ -285,13 +358,28 @@ impl VideoHub {
     pub fn set_sound(&mut self, audio: bool, volume: f32) {
         self.options.audio = audio;
         self.options.volume = volume;
-        let audible = audio && volume > 0.0;
+        let audible = audio && volume.is_finite() && volume > 0.0;
         for playing in self.streams.values() {
             let Some(stream) = playing.stream.upgrade() else { continue };
-            let stream = stream.borrow();
-            stream.set_audio(sounds(audible, playing.heard));
-            stream.set_volume(volume);
+            let mut stream = stream.borrow_mut();
+            let wants = sounds(audible, stream.has_heard_holders());
+            if wants {
+                stream.set_volume(volume);
+                stream.set_audio(true);
+            } else {
+                stream.set_audio(false);
+                stream.set_volume(0.0);
+            }
         }
+    }
+}
+
+/// Clears `settled` when a stream transitions from hardware Vulkan Video to software decode
+/// mid-stream so `VideoHub::optimise` can create a capped copy (and upgrade back on `switch_to`).
+fn reconcile_fallback_settled(was_hardware: &mut bool, settled: &mut bool, is_hardware: bool) {
+    if *was_hardware && !is_hardware {
+        *was_hardware = false;
+        *settled = false;
     }
 }
 
@@ -303,7 +391,23 @@ fn sounds(on: bool, heard: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{VideoHub, sounds};
+    use super::{VideoHub, reconcile_fallback_settled, sounds};
+
+    #[test]
+    fn mid_stream_vulkan_fallback_resets_settled_for_optimise() {
+        let mut was_hardware = true;
+        let mut settled = true;
+        // Staying on hardware keeps settled untouched.
+        reconcile_fallback_settled(&mut was_hardware, &mut settled, true);
+        assert!(was_hardware && settled);
+        // Mid-stream fallback to software clears both flags so `optimise()` runs.
+        reconcile_fallback_settled(&mut was_hardware, &mut settled, false);
+        assert!(!was_hardware && !settled);
+        // Once software stream settles again, staying software leaves `settled = true`.
+        settled = true;
+        reconcile_fallback_settled(&mut was_hardware, &mut settled, false);
+        assert!(!was_hardware && settled);
+    }
 
     #[test]
     fn a_video_used_as_a_picture_stays_silent_when_sound_is_on() {
@@ -319,6 +423,8 @@ mod tests {
         assert_eq!(hub.playing(), 0);
         assert_eq!(hub.cpu_bytes(), 0);
         assert_eq!(hub.trim_paused(), 0);
+        hub.set_hardware_decode(true);
+        assert!(!hub.options.hardware_decode, "software hub must never enable hardware decode");
         hub.drain_events();
         hub.set_target_fps(30.0);
         assert!(!hub.has_fresh_frame());

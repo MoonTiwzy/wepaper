@@ -4,6 +4,8 @@ use std::cell::Cell;
 
 use glow::HasContext;
 
+use super::dmabuf::{DmaBufDesc, is_opaque_fourcc, validate_dmabuf_desc};
+use super::egl::EglImageHandle;
 use super::{Gl, GpuError, MemoryClass};
 
 const COMPRESSED_RGB_S3TC_DXT1: u32 = 0x83F0;
@@ -213,6 +215,8 @@ impl TextureUpload {
             class: MemoryClass::Textures,
             levels: self.levels,
             repeat: Cell::new(false),
+            external: false,
+            egl_image: None,
         };
         texture.set_sampling(sampling, self.levels > 1);
         if let Some(swizzle) = swizzle {
@@ -281,6 +285,10 @@ pub struct Texture {
     pub levels: u32,
     /// Cached wrap mode (`true` = `GL_REPEAT`, `false` = `GL_CLAMP_TO_EDGE`).
     repeat: Cell<bool>,
+    /// Externally backed (DMA-BUF / `EGLImage`) texture; rejects pixel overwrites.
+    external: bool,
+    /// Backing `EGLImage` handle, destroyed after `glDeleteTextures` in [`Drop`].
+    egl_image: Option<EglImageHandle>,
 }
 
 impl Texture {
@@ -513,14 +521,68 @@ impl Texture {
             class,
             levels,
             repeat: Cell::new(false),
+            external: false,
+            egl_image: None,
         };
         texture.set_sampling(Sampling { clamp: true, nearest: false }, levels > 1);
         gl.account(class, bytes as i64);
         Ok(texture)
     }
 
+    /// Imports a Linux DMA-BUF image as a zero-copy `GL_TEXTURE_2D` backed by an `EGLImage`.
+    ///
+    /// Configures mandatory 1-level completeness (`TEXTURE_MAX_LEVEL = 0`, `GL_LINEAR`,
+    /// `GL_CLAMP_TO_EDGE`), forces opaque alpha swizzle (`[R, G, B, 1]`) for RGBX fourccs
+    /// (`XR24`/`XB24`), marks the texture external (rejecting [`write`](Self::write) and
+    /// [`write_bgra`](Self::write_bgra)), and leaves its GL byte count at `0` because the
+    /// backing memory is accounted by the producer (for example Vulkan Video).
+    pub fn from_dmabuf(gl: &Gl, desc: &DmaBufDesc) -> Result<Self, GpuError> {
+        if !gl.caps().dmabuf_import {
+            return Err(GpuError("this OpenGL context cannot import DMA-BUF textures".to_owned()));
+        }
+        validate_dmabuf_desc(desc, gl.caps().max_texture_size, gl.caps().dmabuf_modifiers)?;
+
+        let egl_image = gl.create_dmabuf_image(desc)?;
+        let raw = match bind_dmabuf_texture_2d(gl, egl_image) {
+            Ok(raw) => raw,
+            Err(err) => {
+                gl.destroy_egl_image(egl_image);
+                return Err(err);
+            }
+        };
+
+        gl.bind_texture(15, raw);
+        // SAFETY: `raw` is bound on `GL_TEXTURE_2D`; 1-level DMA-BUF textures require
+        // `TEXTURE_MAX_LEVEL = 0` and non-mipmap filtering to be texture-complete.
+        unsafe {
+            gl.raw().tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+        }
+
+        let texture = Self {
+            gl: gl.clone(),
+            raw,
+            width: desc.width,
+            height: desc.height,
+            format: TextureFormat::Rgba8,
+            bytes: 0,
+            class: MemoryClass::Video,
+            levels: 1,
+            repeat: Cell::new(false),
+            external: true,
+            egl_image: Some(egl_image),
+        };
+        texture.set_sampling(Sampling { clamp: true, nearest: false }, false);
+        if is_opaque_fourcc(desc.fourcc) {
+            texture.set_swizzle([glow::RED, glow::GREEN, glow::BLUE, glow::ONE]);
+        }
+        Ok(texture)
+    }
+
     /// Replaces the whole of level 0 with `pixels`.
     pub fn write(&self, pixels: &[u8]) -> Result<(), GpuError> {
+        if self.external {
+            return Err(GpuError("cannot write pixels into an externally backed texture".to_owned()));
+        }
         let (_, upload, kind) = self.format.gl();
         if self.format.compressed() || (pixels.len() as u64) < self.format.level_size(self.width, self.height)
         {
@@ -548,6 +610,9 @@ impl Texture {
     /// Replaces level 0 of an `Rgba8` texture directly from `BGRA` pixels with row stride `stride_bytes`
     /// (pass `0` for tightly packed rows).
     pub fn write_bgra(&self, pixels: &[u8], stride_bytes: usize) -> Result<(), GpuError> {
+        if self.external {
+            return Err(GpuError("cannot write pixels into an externally backed texture".to_owned()));
+        }
         if self.format != TextureFormat::Rgba8 {
             return Err(GpuError("BGRA upload requires an Rgba8 texture".to_owned()));
         }
@@ -657,14 +722,80 @@ impl Texture {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Whether this texture is externally backed (imported from a DMA-BUF / `EGLImage`).
+    pub fn is_external(&self) -> bool {
+        self.external
+    }
+}
+
+fn drain_gl_errors(gl: &Gl) {
+    for _ in 0..16 {
+        // SAFETY: `glGetError` has no preconditions on the current context.
+        if unsafe { gl.raw().get_error() } == glow::NO_ERROR {
+            break;
+        }
+    }
+}
+
+fn bind_dmabuf_texture_2d(gl: &Gl, egl_image: EglImageHandle) -> Result<glow::Texture, GpuError> {
+    let try_bind = |use_oes: bool| -> Result<glow::Texture, (Option<u32>, GpuError)> {
+        // SAFETY: the GL context is current on this thread.
+        let raw = unsafe { gl.raw().create_texture() }.map_err(|e| (None, GpuError(e)))?;
+        gl.bind_texture(15, raw);
+        drain_gl_errors(gl);
+        let call =
+            if use_oes { gl.bind_egl_image_oes(egl_image) } else { gl.bind_egl_image_ext_storage(egl_image) };
+        if let Err(err) = call {
+            gl.forget_texture(raw);
+            // SAFETY: `raw` was created above on the current context.
+            unsafe { gl.raw().delete_texture(raw) };
+            return Err((None, err));
+        }
+        // SAFETY: `glGetError` queries the result of the target bind above.
+        let err = unsafe { gl.raw().get_error() };
+        if err == glow::NO_ERROR {
+            return Ok(raw);
+        }
+        gl.forget_texture(raw);
+        // SAFETY: `raw` was created above on the current context.
+        unsafe { gl.raw().delete_texture(raw) };
+        let fn_name = if use_oes { "glEGLImageTargetTexture2DOES" } else { "glEGLImageTargetTexStorageEXT" };
+        Err((Some(err), GpuError(format!("{fn_name} failed for DMA-BUF (GL error 0x{err:x})"))))
+    };
+
+    if gl.has_egl_image_oes() {
+        match try_bind(true) {
+            Ok(raw) => Ok(raw),
+            Err((oes_code, oes_err)) if gl.has_egl_image_ext_storage() => match try_bind(false) {
+                Ok(raw) => Ok(raw),
+                Err((ext_code, ext_err)) => match (oes_code, ext_code) {
+                    (Some(a), Some(b)) => Err(GpuError(format!(
+                        "binding DMA-BUF EGLImage failed via glEGLImageTargetTexture2DOES (0x{a:x}) and glEGLImageTargetTexStorageEXT (0x{b:x})"
+                    ))),
+                    _ => Err(GpuError(format!("{oes_err}; fallback: {ext_err}"))),
+                },
+            },
+            Err((_, err)) => Err(err),
+        }
+    } else if gl.has_egl_image_ext_storage() {
+        try_bind(false).map_err(|(_, err)| err)
+    } else {
+        Err(GpuError("no GL EGLImage 2D target entry point available".to_owned()))
+    }
 }
 
 impl Drop for Texture {
     fn drop(&mut self) {
         self.gl.forget_texture(self.raw);
-        self.gl.account(self.class, -(self.bytes as i64));
+        if self.bytes != 0 {
+            self.gl.account(self.class, -(self.bytes as i64));
+        }
         // SAFETY: the texture belongs to the process's one context, which is current on this thread.
         unsafe { self.gl.raw().delete_texture(self.raw) };
+        if let Some(image) = self.egl_image.take() {
+            self.gl.destroy_egl_image(image);
+        }
     }
 }
 

@@ -1,21 +1,416 @@
 //! EGL: the display connection, the one context, and window surfaces.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use khronos_egl as egl;
 
+use super::context::Loader;
+use super::dmabuf::{
+    DmaBufDesc, DrmDeviceId, EGL_LINUX_DMA_BUF_EXT, build_egl_attribs, build_egl_khr_attribs,
+};
 use super::{Gl, GpuError};
 
-type Egl = egl::DynamicInstance<egl::EGL1_5>;
+pub(super) type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
 const PLATFORM_DEVICE: egl::Enum = 0x313F;
 const PLATFORM_SURFACELESS: egl::Enum = 0x31DD;
 const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
+const EGL_DEVICE_EXT: egl::Int = 0x322C;
 const DRM_DEVICE_FILE: egl::Int = 0x3233;
+const DRM_RENDER_NODE_FILE: egl::Int = 0x3377;
 /// `EGL_EXT_pixel_format_float`: tells fixed-point configs apart from FP16/FP32 ones.
 const COLOR_COMPONENT_TYPE_EXT: egl::Int = 0x3339;
 const COLOR_COMPONENT_TYPE_FIXED_EXT: egl::Int = 0x333A;
+
+type QueryDisplayAttribExt =
+    unsafe extern "system" fn(egl::EGLDisplay, egl::Int, *mut egl::Attrib) -> egl::Boolean;
+type QueryDeviceStringExt = unsafe extern "system" fn(*mut c_void, egl::Int) -> *const std::ffi::c_char;
+type QueryDmaBufModifiersExt = unsafe extern "system" fn(
+    egl::EGLDisplay,
+    egl::Int,
+    egl::Int,
+    *mut u64,
+    *mut egl::Boolean,
+    *mut egl::Int,
+) -> egl::Boolean;
+type CreateImageKhr = unsafe extern "system" fn(
+    egl::EGLDisplay,
+    egl::EGLContext,
+    egl::Enum,
+    egl::EGLClientBuffer,
+    *const egl::Int,
+) -> egl::EGLImage;
+type DestroyImageKhr = unsafe extern "system" fn(egl::EGLDisplay, egl::EGLImage) -> egl::Boolean;
+type EglImageTargetTexture2dOes = unsafe extern "system" fn(u32, *mut c_void);
+type EglImageTargetTexStorageExt = unsafe extern "system" fn(u32, *mut c_void, *const i32);
+
+/// An imported `EGLImage` together with whether it was created via `eglCreateImageKHR`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EglImageHandle {
+    image: egl::Image,
+    khr: bool,
+}
+
+/// EGL-to-OpenGL DMA-BUF interop state held on [`Gl`], guarded against use after [`Context`] drop.
+pub(super) struct EglBridge {
+    egl: Rc<Egl>,
+    display: egl::Display,
+    alive: Rc<Cell<bool>>,
+    has_dmabuf_import: bool,
+    has_dmabuf_modifiers: bool,
+    query_dmabuf_modifiers: Option<QueryDmaBufModifiersExt>,
+    khr_image: Option<(CreateImageKhr, DestroyImageKhr)>,
+    oes_target: Option<EglImageTargetTexture2dOes>,
+    ext_storage: Option<EglImageTargetTexStorageExt>,
+}
+
+impl EglBridge {
+    /// Probes EGL display extensions and GL `EGLImage` target entry points for a hardware context.
+    pub(super) fn probe(
+        egl: Rc<Egl>,
+        display: egl::Display,
+        alive: Rc<Cell<bool>>,
+        gl_extensions: &HashSet<String>,
+        loader: &Loader,
+    ) -> Self {
+        let display_exts =
+            egl.query_string(Some(display), egl::EXTENSIONS).ok().and_then(|s| s.to_str().ok()).unwrap_or("");
+        let has_dmabuf_import = has_extension_token(display_exts, "EGL_EXT_image_dma_buf_import");
+        let has_dmabuf_modifiers =
+            has_dmabuf_import && has_extension_token(display_exts, "EGL_EXT_image_dma_buf_import_modifiers");
+        let has_image_base = has_extension_token(display_exts, "EGL_KHR_image_base");
+
+        let query_dmabuf_modifiers = if has_dmabuf_modifiers {
+            egl.get_proc_address("eglQueryDmaBufModifiersEXT").map(|addr| {
+                // SAFETY: `EGL_EXT_image_dma_buf_import_modifiers` is advertised and this is its
+                // documented C signature (`PFNEGLQUERYDMABUFMODIFIERSEXTPROC`).
+                unsafe { std::mem::transmute::<extern "system" fn(), QueryDmaBufModifiersExt>(addr) }
+            })
+        } else {
+            None
+        };
+
+        let khr_image = if has_image_base {
+            match (egl.get_proc_address("eglCreateImageKHR"), egl.get_proc_address("eglDestroyImageKHR")) {
+                (Some(create), Some(destroy)) => {
+                    // SAFETY: `EGL_KHR_image_base` is advertised and these are its documented C signatures.
+                    let create =
+                        unsafe { std::mem::transmute::<extern "system" fn(), CreateImageKhr>(create) };
+                    // SAFETY: `EGL_KHR_image_base` is advertised and this matches `PFNEGLDESTROYIMAGEKHRPROC`.
+                    let destroy =
+                        unsafe { std::mem::transmute::<extern "system" fn(), DestroyImageKhr>(destroy) };
+                    Some((create, destroy))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let oes_target = if gl_extensions.contains("GL_OES_EGL_image") {
+            let addr = loader(c"glEGLImageTargetTexture2DOES");
+            if addr.is_null() {
+                None
+            } else {
+                // SAFETY: `GL_OES_EGL_image` is advertised by the current GL context and `addr` is non-null.
+                Some(unsafe { std::mem::transmute::<*const c_void, EglImageTargetTexture2dOes>(addr) })
+            }
+        } else {
+            None
+        };
+
+        let ext_storage = if gl_extensions.contains("GL_EXT_EGL_image_storage") {
+            let addr = loader(c"glEGLImageTargetTexStorageEXT");
+            if addr.is_null() {
+                None
+            } else {
+                // SAFETY: `GL_EXT_EGL_image_storage` is advertised by the current GL context and `addr` is non-null.
+                Some(unsafe { std::mem::transmute::<*const c_void, EglImageTargetTexStorageExt>(addr) })
+            }
+        } else {
+            None
+        };
+
+        Self {
+            egl,
+            display,
+            alive,
+            has_dmabuf_import,
+            has_dmabuf_modifiers,
+            query_dmabuf_modifiers,
+            khr_image,
+            oes_target,
+            ext_storage,
+        }
+    }
+
+    pub(super) fn can_import_dmabuf(&self) -> bool {
+        self.has_dmabuf_import && (self.oes_target.is_some() || self.ext_storage.is_some())
+    }
+
+    pub(super) fn has_dmabuf_modifiers(&self) -> bool {
+        self.has_dmabuf_modifiers
+    }
+
+    pub(super) fn has_oes_target(&self) -> bool {
+        self.oes_target.is_some()
+    }
+
+    pub(super) fn has_ext_storage(&self) -> bool {
+        self.ext_storage.is_some()
+    }
+
+    /// Queries the DRM render or card node backing this EGL display via `EGL_EXT_device_query`.
+    pub(super) fn query_drm_device(&self) -> Option<DrmDeviceId> {
+        if !self.alive.get() {
+            return None;
+        }
+        let client_exts =
+            self.egl.query_string(None, egl::EXTENSIONS).ok().and_then(|s| s.to_str().ok()).unwrap_or("");
+        if !client_exts.is_empty() && !has_extension_token(client_exts, "EGL_EXT_device_query") {
+            return None;
+        }
+        let query_display = self.egl.get_proc_address("eglQueryDisplayAttribEXT")?;
+        let query_device = self.egl.get_proc_address("eglQueryDeviceStringEXT")?;
+        // SAFETY: `EGL_EXT_device_query` is advertised and these match `PFNEGLQUERYDISPLAYATTRIBEXTPROC`
+        // and `PFNEGLQUERYDEVICESTRINGEXTPROC`.
+        let (query_display, query_device) = unsafe {
+            (
+                std::mem::transmute::<extern "system" fn(), QueryDisplayAttribExt>(query_display),
+                std::mem::transmute::<extern "system" fn(), QueryDeviceStringExt>(query_device),
+            )
+        };
+        let mut device_attrib: egl::Attrib = 0;
+        // SAFETY: `self.display` is initialized and alive; `device_attrib` is valid out storage.
+        let ok = unsafe { query_display(self.display.as_ptr(), EGL_DEVICE_EXT, &mut device_attrib) };
+        if ok == egl::FALSE || device_attrib == 0 {
+            return None;
+        }
+        let device = device_attrib as *mut c_void;
+        let device_exts = query_device_string_opt(query_device, device, egl::EXTENSIONS);
+        let try_render = device_exts
+            .as_deref()
+            .is_none_or(|exts| has_extension_token(exts, "EGL_EXT_device_drm_render_node"));
+        let try_primary =
+            device_exts.as_deref().is_none_or(|exts| has_extension_token(exts, "EGL_EXT_device_drm"));
+
+        if try_render
+            && let Some(path) = query_device_string_opt(query_device, device, DRM_RENDER_NODE_FILE)
+            && let Some(id) = drm_device_from_path(&path, false)
+        {
+            return Some(id);
+        }
+        if try_primary
+            && let Some(path) = query_device_string_opt(query_device, device, DRM_DEVICE_FILE)
+            && let Some(id) = drm_device_from_path(&path, true)
+        {
+            return Some(id);
+        }
+        None
+    }
+
+    /// Queries `(modifier, external_only)` pairs supported by EGL for DRM `fourcc`.
+    pub(super) fn query_dmabuf_modifiers(&self, fourcc: u32) -> Vec<(u64, bool)> {
+        if !self.alive.get() || !self.has_dmabuf_modifiers {
+            return Vec::new();
+        }
+        let Some(query_fn) = self.query_dmabuf_modifiers else {
+            return Vec::new();
+        };
+        let mut count: egl::Int = 0;
+        // SAFETY: `self.display` is alive; passing `max_modifiers = 0` and null output buffers
+        // queries the modifier count per `EGL_EXT_image_dma_buf_import_modifiers`.
+        let ok = unsafe {
+            query_fn(
+                self.display.as_ptr(),
+                fourcc as egl::Int,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut count,
+            )
+        };
+        if ok == egl::FALSE || count <= 0 {
+            return Vec::new();
+        }
+        let capacity = (count as usize).min(4096);
+        let mut modifiers = vec![0u64; capacity];
+        let mut external_only = vec![egl::FALSE; capacity];
+        let mut actual: egl::Int = 0;
+        // SAFETY: both output slices hold `capacity` elements and `self.display` is alive.
+        let ok = unsafe {
+            query_fn(
+                self.display.as_ptr(),
+                fourcc as egl::Int,
+                capacity as egl::Int,
+                modifiers.as_mut_ptr(),
+                external_only.as_mut_ptr(),
+                &mut actual,
+            )
+        };
+        if ok == egl::FALSE || actual <= 0 {
+            return Vec::new();
+        }
+        let len = (actual as usize).min(capacity);
+        (0..len).map(|i| (modifiers[i], external_only[i] != egl::FALSE)).collect()
+    }
+
+    /// Creates an `EGLImage` backed by a validated Linux DMA-BUF descriptor.
+    pub(super) fn create_dmabuf_image(&self, desc: &DmaBufDesc) -> Result<EglImageHandle, GpuError> {
+        if !self.alive.get() {
+            return Err(GpuError("EGL context has already been destroyed".to_owned()));
+        }
+        if !self.can_import_dmabuf() {
+            return Err(GpuError("this EGL/OpenGL context cannot import DMA-BUF textures".to_owned()));
+        }
+        let attribs = build_egl_attribs(desc, self.has_dmabuf_modifiers);
+        // SAFETY: `EGL_NO_CONTEXT` and null `ClientBuffer` are required by `EGL_EXT_image_dma_buf_import`
+        // for `EGL_LINUX_DMA_BUF_EXT`.
+        let no_ctx = unsafe { egl::Context::from_ptr(egl::NO_CONTEXT) };
+        // SAFETY: null client buffer is required for `EGL_LINUX_DMA_BUF_EXT`.
+        let null_buf = unsafe { egl::ClientBuffer::from_ptr(std::ptr::null_mut()) };
+        match self.egl.create_image(self.display, no_ctx, EGL_LINUX_DMA_BUF_EXT, null_buf, attribs.as_slice())
+        {
+            Ok(image) => Ok(EglImageHandle { image, khr: false }),
+            Err(primary_err) => {
+                if let Some((create_khr, _)) = self.khr_image {
+                    let khr_attribs = build_egl_khr_attribs(desc, self.has_dmabuf_modifiers);
+                    // SAFETY: `create_khr` was loaded for `EGL_KHR_image_base`, `self.display` is
+                    // alive, and `khr_attribs` is `EGL_NONE`-terminated.
+                    let raw = unsafe {
+                        create_khr(
+                            self.display.as_ptr(),
+                            egl::NO_CONTEXT,
+                            EGL_LINUX_DMA_BUF_EXT,
+                            std::ptr::null_mut(),
+                            khr_attribs.as_slice().as_ptr(),
+                        )
+                    };
+                    if raw != egl::NO_IMAGE {
+                        // SAFETY: `raw` is a non-null `EGLImageKHR` just returned by `eglCreateImageKHR`.
+                        let image = unsafe { egl::Image::from_ptr(raw) };
+                        return Ok(EglImageHandle { image, khr: true });
+                    }
+                    let khr_err =
+                        self.egl.get_error().map_or_else(|| "unknown error".to_owned(), |e| e.to_string());
+                    return Err(GpuError(format!(
+                        "eglCreateImage ({primary_err}) and eglCreateImageKHR ({khr_err}) failed for DMA-BUF"
+                    )));
+                }
+                Err(fail("eglCreateImage failed for DMA-BUF", primary_err))
+            }
+        }
+    }
+
+    /// Destroys an `EGLImage` if the backing EGL display is still alive.
+    pub(super) fn destroy_image(&self, handle: EglImageHandle) {
+        if !self.alive.get() {
+            return;
+        }
+        if handle.khr
+            && let Some((_, destroy_khr)) = self.khr_image
+        {
+            // SAFETY: `self.alive` guarantees `self.display` is live and `handle.image` came from it.
+            let _ = unsafe { destroy_khr(self.display.as_ptr(), handle.image.as_ptr()) };
+            return;
+        }
+        let _ = self.egl.destroy_image(self.display, handle.image);
+    }
+
+    /// Binds `handle` to the currently bound `GL_TEXTURE_2D` via `glEGLImageTargetTexture2DOES`.
+    pub(super) fn bind_image_oes(&self, handle: EglImageHandle) -> Result<(), GpuError> {
+        if !self.alive.get() {
+            return Err(GpuError("EGL context has already been destroyed".to_owned()));
+        }
+        let Some(target_2d) = self.oes_target else {
+            return Err(GpuError("glEGLImageTargetTexture2DOES is unavailable".to_owned()));
+        };
+        // SAFETY: caller bound a live `GL_TEXTURE_2D` on the current context and `handle.image` is live.
+        unsafe { target_2d(glow::TEXTURE_2D, handle.image.as_ptr()) };
+        Ok(())
+    }
+
+    /// Binds `handle` to a newly created, currently bound `GL_TEXTURE_2D` via `glEGLImageTargetTexStorageEXT`.
+    pub(super) fn bind_image_ext_storage(&self, handle: EglImageHandle) -> Result<(), GpuError> {
+        if !self.alive.get() {
+            return Err(GpuError("EGL context has already been destroyed".to_owned()));
+        }
+        let Some(tex_storage) = self.ext_storage else {
+            return Err(GpuError("glEGLImageTargetTexStorageEXT is unavailable".to_owned()));
+        };
+        // SAFETY: caller bound a newly created `GL_TEXTURE_2D` on the current context, `handle.image`
+        // is live, and a null attrib list requests default immutable storage.
+        unsafe { tex_storage(glow::TEXTURE_2D, handle.image.as_ptr(), std::ptr::null()) };
+        Ok(())
+    }
+}
+
+/// Returns `true` when space-delimited `extensions` contains the exact extension token `name`.
+pub(super) fn has_extension_token(extensions: &str, name: &str) -> bool {
+    !name.is_empty() && extensions.split_ascii_whitespace().any(|token| token == name)
+}
+
+fn query_device_string_opt(
+    query: QueryDeviceStringExt,
+    device: *mut c_void,
+    name: egl::Int,
+) -> Option<String> {
+    // SAFETY: `device` is a live `EGLDeviceEXT` from the active display; the returned string
+    // is owned by the EGL driver and remains valid across the call.
+    let ptr = unsafe { query(device, name) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is a non-null NUL-terminated string returned by `eglQueryDeviceStringEXT`.
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn path_is_render_node(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("renderD"))
+}
+
+fn stat_device_rdev(path: &Path) -> Option<(i64, i64)> {
+    let rdev = std::fs::metadata(path).ok()?.rdev();
+    Some((i64::from(libc::major(rdev)), i64::from(libc::minor(rdev))))
+}
+
+fn find_sibling_render_node(card_path: &Path) -> Option<PathBuf> {
+    let name = card_path.file_name()?;
+    let drm_dir = Path::new("/sys/class/drm").join(name).join("device/drm");
+    let entries = std::fs::read_dir(drm_dir).ok()?;
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        if file.to_str().is_some_and(|s| s.starts_with("renderD")) {
+            return Some(Path::new("/dev/dri").join(file));
+        }
+    }
+    None
+}
+
+fn drm_device_from_path(path: &str, prefer_render_sibling: bool) -> Option<DrmDeviceId> {
+    if path.is_empty() {
+        return None;
+    }
+    let path_buf = PathBuf::from(path);
+    if path_is_render_node(&path_buf) {
+        let (major, minor) = stat_device_rdev(&path_buf)?;
+        return Some(DrmDeviceId { render_node: Some(path_buf), major, minor, is_render: true });
+    }
+    if prefer_render_sibling
+        && let Some(render_path) = find_sibling_render_node(&path_buf)
+        && let Some((major, minor)) = stat_device_rdev(&render_path)
+    {
+        return Some(DrmDeviceId { render_node: Some(render_path), major, minor, is_render: true });
+    }
+    let (major, minor) = stat_device_rdev(&path_buf)?;
+    Some(DrmDeviceId { render_node: None, major, minor, is_render: false })
+}
 
 /// The process's OpenGL context and the display it lives on.
 pub struct Context {
@@ -30,6 +425,8 @@ pub struct Context {
     hoards_releases: bool,
     /// Terminate `display` and release the EGL thread on drop (software surfaceless contexts only).
     terminate_on_drop: bool,
+    /// Shared with [`EglBridge`]; cleared in [`Drop`] before the display/context is torn down.
+    bridge_alive: Rc<Cell<bool>>,
 }
 
 /// A window the context can draw to.
@@ -166,10 +563,14 @@ impl Context {
         };
         // SAFETY: the context made current above is the one these functions belong to.
         let raw = unsafe { glow::Context::from_loader_function(&lookup) };
+        let bridge_alive = Rc::new(Cell::new(true));
         let gl = Gl::new(
             raw,
             compatibility,
             Box::new(move |name| name.to_str().map_or(std::ptr::null(), &lookup)),
+            egl.clone(),
+            display,
+            bridge_alive.clone(),
         );
         let description = format!("{} ({}, {name})", gl.caps().renderer, gl.caps().version);
         Ok(Self {
@@ -181,6 +582,7 @@ impl Context {
             description,
             hoards_releases: false,
             terminate_on_drop: false,
+            bridge_alive,
         })
     }
 
@@ -235,6 +637,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        self.bridge_alive.set(false);
         let _ = self.egl.make_current(self.display, None, None, None);
         let _ = self.egl.destroy_context(self.display, self.context);
         if self.terminate_on_drop {
@@ -421,7 +824,33 @@ fn same_gpu(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigDesc, nvidia_surfaces, pick_config_index, version_hoards};
+    use std::path::Path;
+
+    use super::{
+        ConfigDesc, has_extension_token, nvidia_surfaces, path_is_render_node, pick_config_index,
+        version_hoards,
+    };
+
+    #[test]
+    fn extension_token_matching_is_exact() {
+        let exts = "EGL_EXT_image_dma_buf_import_modifiers EGL_KHR_image_base\tEGL_EXT_device_query";
+        assert!(!has_extension_token(exts, "EGL_EXT_image_dma_buf_import"));
+        assert!(has_extension_token(exts, "EGL_EXT_image_dma_buf_import_modifiers"));
+        assert!(has_extension_token(exts, "EGL_KHR_image_base"));
+        assert!(has_extension_token(exts, "EGL_EXT_device_query"));
+        assert!(!has_extension_token(exts, "EGL_KHR_image"));
+        assert!(!has_extension_token(exts, ""));
+        assert!(!has_extension_token("", "EGL_KHR_image_base"));
+    }
+
+    #[test]
+    fn render_node_paths_are_distinguished_from_cards() {
+        assert!(path_is_render_node(Path::new("/dev/dri/renderD128")));
+        assert!(path_is_render_node(Path::new("/dev/dri/renderD129")));
+        assert!(!path_is_render_node(Path::new("/dev/dri/card0")));
+        assert!(!path_is_render_node(Path::new("/dev/dri/card1")));
+        assert!(!path_is_render_node(Path::new("")));
+    }
 
     #[test]
     fn minimal_config_avoids_float_wide_depth_stencil_msaa_and_alpha() {

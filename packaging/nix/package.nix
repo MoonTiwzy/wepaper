@@ -11,6 +11,7 @@
   glib-networking,
   gst_all_1,
   libglvnd,
+  vulkan-loader,
   mpv-unwrapped,
   ffmpeg,
   pulseaudio,
@@ -73,14 +74,15 @@ rustPlatform.buildRustPackage {
     substituteInPlace $out/lib/systemd/user/wepaper.service --replace-fail '%h/.local/bin/wepaper' "$out/bin/wepaper"
   '';
 
-  # EGL and libmpv are opened at run time, not linked; ffmpeg, parec and fc-match
-  # are run when a wallpaper needs them.
+  # EGL, Vulkan (vulkan-loader) and libmpv are opened at run time, not linked;
+  # ffmpeg, parec and fc-match are run when a wallpaper needs them.
   postFixup = ''
     wrapProgram $out/bin/wepaper \
       --prefix LD_LIBRARY_PATH : ${
         lib.makeLibraryPath [
           wayland
           libglvnd
+          vulkan-loader
           mpv-unwrapped
         ]
       } \

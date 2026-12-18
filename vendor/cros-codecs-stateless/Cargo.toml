@@ -1,0 +1,14 @@
+[package]
+name = "cros-codecs-stateless"
+version = "0.0.6"
+edition = "2021"
+authors = ["The ChromiumOS Authors"]
+description = "Minimal pure-Rust stateless H.264, H.265, and AV1 bitstream parsers and decoders extracted from cros-codecs"
+license = "BSD-3-Clause"
+repository = "https://github.com/chromeos/cros-codecs"
+publish = false
+
+[workspace]
+
+[dependencies]
+log = "0.4"
