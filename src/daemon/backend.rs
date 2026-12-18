@@ -22,7 +22,9 @@ pub(super) struct GlPipeline {
     // Dropped in declaration order so GL programs/targets/engine free before the EGL context.
     pub(super) shaders: Vec<(String, wepaper_engine::post::PostPass)>,
     pub(super) look_pass: Option<wepaper_engine::post::PostPass>,
+    look_pass_tried: bool,
     pub(super) fade_pass: Option<wepaper_engine::post::PostPass>,
+    fade_pass_tried: bool,
     pub(super) engine: Engine,
     pub(super) context: gpu::Context,
     /// Head id whose EGL window surface is currently bound, or `None` when surfaceless.
@@ -56,14 +58,40 @@ impl GlPipeline {
                 Err(why) => log::warn!("shader plugin {}: {why}", manifest.id),
             }
         }
-        let gl = context.gl().clone();
-        let look_pass = wepaper_engine::post::PostPass::compile(&gl, look::SHADER)
-            .inspect_err(|why| log::warn!("looks: {why}"))
-            .ok();
-        let fade_pass = wepaper_engine::post::PostPass::compile(&gl, fade::SHADER)
-            .inspect_err(|why| log::warn!("wallpapers change at once: {why}"))
-            .ok();
-        Ok(Self { shaders, look_pass, fade_pass, engine, context, current_surface: None })
+        Ok(Self {
+            shaders,
+            look_pass: None,
+            look_pass_tried: false,
+            fade_pass: None,
+            fade_pass_tried: false,
+            engine,
+            context,
+            current_surface: None,
+        })
+    }
+
+    /// Compiles `look_pass` lazily on first non-plain look instead of eagerly at startup.
+    pub(super) fn ensure_look_pass(&mut self) -> Option<&mut wepaper_engine::post::PostPass> {
+        if !self.look_pass_tried {
+            self.look_pass_tried = true;
+            let gl = self.context.gl().clone();
+            self.look_pass = wepaper_engine::post::PostPass::compile(&gl, look::SHADER)
+                .inspect_err(|why| log::warn!("looks: {why}"))
+                .ok();
+        }
+        self.look_pass.as_mut()
+    }
+
+    /// Compiles `fade_pass` lazily on first transition ghost instead of eagerly at startup.
+    pub(super) fn ensure_fade_pass(&mut self) -> Option<&mut wepaper_engine::post::PostPass> {
+        if !self.fade_pass_tried {
+            self.fade_pass_tried = true;
+            let gl = self.context.gl().clone();
+            self.fade_pass = wepaper_engine::post::PostPass::compile(&gl, fade::SHADER)
+                .inspect_err(|why| log::warn!("wallpapers change at once: {why}"))
+                .ok();
+        }
+        self.fade_pass.as_mut()
     }
 
     pub(super) fn make_current_surfaceless(&mut self) -> Result<(), String> {
@@ -336,6 +364,8 @@ impl Backend {
                 let _ = gl.make_current_surfaceless();
                 gl.engine.videos().trim_paused();
                 gl.engine.trim();
+                // SAFETY: the GL context was just made current on this thread.
+                unsafe { glow::HasContext::finish(gl.engine.gl().raw()) };
             }
             Self::Cpu { sw_videos, gl, .. } => {
                 sw_videos.trim_paused();
@@ -345,6 +375,17 @@ impl Backend {
                     gl.engine.trim();
                 }
             }
+        }
+    }
+
+    /// Flushes and completes pending GL deletions on hardware GPU contexts after
+    /// detaching a scene/wallpaper so freed driver allocations settle before the next load.
+    pub(super) fn finish_gl(&mut self) {
+        if let Self::Gpu { gl, .. } = self
+            && gl.make_current_surfaceless().is_ok()
+        {
+            // SAFETY: the GL context was just made current on this thread.
+            unsafe { glow::HasContext::finish(gl.engine.gl().raw()) };
         }
     }
 
@@ -461,6 +502,19 @@ pub(super) fn apply_post(
     }
 }
 
+/// Prepares the lazy `look_pass` for `look` and returns whether any post-process pass runs.
+fn prepare_post_passes(gl: &mut GlPipeline, look: look::Look) -> bool {
+    if !look.plain_picture() {
+        if let Some(pass) = gl.ensure_look_pass() {
+            pass.enabled = true;
+            look.apply(pass);
+        }
+    } else if let Some(pass) = &mut gl.look_pass {
+        pass.enabled = false;
+    }
+    gl.shaders.iter().any(|(_, pass)| pass.enabled) || gl.look_pass.as_ref().is_some_and(|pass| pass.enabled)
+}
+
 /// Draws `wallpaper` for `input` into `to` (`None`: the current surface) of `size`,
 /// through the output's look and output shaders using pooled staging targets.
 #[allow(clippy::too_many_arguments)]
@@ -475,13 +529,7 @@ pub(super) fn paint_wallpaper(
     force: bool,
     stepped: bool,
 ) -> bool {
-    if let Some(pass) = &mut gl.look_pass {
-        pass.enabled = !look.plain_picture();
-        look.apply(pass);
-    }
-    let shaded = gl.shaders.iter().any(|(_, pass)| pass.enabled)
-        || gl.look_pass.as_ref().is_some_and(|pass| pass.enabled);
-    if !shaded {
+    if !prepare_post_passes(gl, look) {
         return if stepped {
             gl.engine.draw_wallpaper(wallpaper, input, to, size, force)
         } else {
@@ -521,13 +569,7 @@ pub(super) fn present_shared_target(
     to: Option<glow::Framebuffer>,
     size: (u32, u32),
 ) {
-    if let Some(pass) = &mut gl.look_pass {
-        pass.enabled = !look.plain_picture();
-        look.apply(pass);
-    }
-    let shaded = gl.shaders.iter().any(|(_, pass)| pass.enabled)
-        || gl.look_pass.as_ref().is_some_and(|pass| pass.enabled);
-    if shaded {
+    if prepare_post_passes(gl, look) {
         apply_post(&mut gl.engine, gl.look_pass.as_ref(), &gl.shaders, shared_target, to, size, clock as f32);
     } else {
         shared_target.blit(to, size);

@@ -65,6 +65,14 @@ fn descend<'a>(tree: &'a Value, path: &[&str]) -> Option<&'a Value> {
     })
 }
 
+/// Whether setting `outputs/<name>/look/<key>` requires copy-on-write forking a shared scene.
+///
+/// Only a real change in playback `rate` requires splitting a shared scene onto its own clock;
+/// no-op resets (for example setting `rate = null` when `rate` is already `1.0`) must not fork.
+fn rate_change_needs_fork(key: &str, current_rate: f32, next_rate: f32) -> bool {
+    key == "rate" && current_rate.to_bits() != next_rate.to_bits()
+}
+
 /// Whether the answer to a request for `path` holds the allocator's count.
 fn asks_heap(path: &[&str]) -> bool {
     path.iter().zip(["memory", "heap"]).all(|(part, known)| *part == known)
@@ -299,19 +307,25 @@ impl Daemon {
             }
             Request::Hide { output } => self.targets(output.as_deref()).map(|ids| {
                 for id in ids {
+                    self.release_slot_dmabuf(id);
                     self.detach_slot_media(id);
-                    let Some(slot) = self.slots.get_mut(&id) else { continue };
-                    slot.renderer = None;
-                    slot.retiring = None;
-                    slot.arriving = None;
-                    slot.linger = false;
-                    slot.ghost = None;
-                    slot.covered = false;
-                    slot.paused_since = None;
-                    slot.pause_tier = 0;
-                    slot.shown = Shown::default();
-                    slot.error = None;
-                    slot.stale = true;
+                    let old_ghost = {
+                        let Some(slot) = self.slots.get_mut(&id) else { continue };
+                        slot.renderer = None;
+                        slot.retiring = None;
+                        slot.arriving = None;
+                        slot.linger = false;
+                        slot.renew_swapchain = false;
+                        slot.covered = false;
+                        slot.paused_since = None;
+                        slot.pause_tier = 0;
+                        slot.shown = Shown::default();
+                        slot.error = None;
+                        slot.stale = true;
+                        slot.rejected_dmabuf_format = None;
+                        slot.ghost.take()
+                    };
+                    Self::retire_ghost_surfaceless(&mut self.backend, old_ghost, false);
                     // The surface would keep its last frame: a new one has nothing on
                     // it, and what is under the wallpaper shows.
                     let name = self.name_of(id);
@@ -377,6 +391,7 @@ impl Daemon {
         let mut covered_changes = Vec::new();
         for id in ids {
             let mut scene_id = None;
+            let mut dropped_ghost = None;
             if let Some(slot) = self.slots.get_mut(&id) {
                 let was_paused = slot.paused;
                 let prev_covered = slot.covered;
@@ -386,7 +401,7 @@ impl Daemon {
                         slot.covered = cov;
                     }
                     // Tier 1 immediate reclamation: drop transient transition buffers.
-                    slot.ghost = None;
+                    dropped_ghost = slot.ghost.take();
                     if slot.paused_since.is_none() {
                         slot.paused_since = Some(now);
                     }
@@ -410,6 +425,9 @@ impl Daemon {
                 if let Some(renderer) = &mut slot.renderer {
                     renderer.send(&obj! { "cmd" => if paused { "pause" } else { "resume" } });
                 }
+            }
+            if dropped_ghost.is_some() {
+                Self::retire_ghost_surfaceless(&mut self.backend, dropped_ghost, false);
             }
             if paused && let Some(device) = self.devices.iter_mut().find(|d| d.id == id) {
                 if let Some(gl) = self.backend.gl_mut() {
@@ -473,19 +491,7 @@ impl Daemon {
         };
         // An output that cannot show it keeps what it had; the others are not undone
         // for it, and what they show now is what is remembered.
-        let mut failure = None;
-        let mut any = false;
-        for id in ids {
-            match self.load(id, &shown) {
-                Ok(()) => {
-                    any = true;
-                    if let Some(slot) = self.slots.get_mut(&id) {
-                        slot.shown = Shown { fill: slot.shown.fill, look: slot.shown.look, ..shown.clone() };
-                    }
-                }
-                Err(why) => failure = failure.or(Some(why)),
-            }
-        }
+        let (any, failure) = self.show_on_outputs(&ids, &folder, &shown);
         if any {
             if named {
                 self.remember(&shown);
@@ -559,13 +565,20 @@ impl Daemon {
                 let mut probe = super::look::Look::default();
                 probe.set(key, value)?;
                 for &id in &ids {
-                    if *key == "rate" {
+                    if self
+                        .slots
+                        .get(&id)
+                        .is_some_and(|slot| rate_change_needs_fork(key, slot.shown.look.rate, probe.rate))
+                    {
                         self.fork_shared_scene_if_needed(id, &ids)?;
                     }
                     let is_device = self.devices.iter().any(|device| device.id == id);
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
+                    let prev_look = slot.shown.look;
                     slot.shown.look.set(key, value)?;
-                    slot.stale = true;
+                    if slot.shown.look != prev_look {
+                        slot.stale = true;
+                    }
                     let rate = slot.shown.look.rate;
                     let frame = slot.shown.look.frame();
                     match &mut slot.media {
@@ -997,7 +1010,28 @@ impl Daemon {
                 self.sync_engine_limits();
                 self.redraw_all();
             }
-            "texture_max_side" | "compress_textures" | "video_max_width" | "video_hardware" => {
+            "texture_max_side" | "compress_textures" | "video_max_width" => {
+                self.sync_engine_limits();
+            }
+            "video_hardware" => {
+                if !self.settings.video_hardware {
+                    let dmabuf_heads: Vec<u32> = self
+                        .display
+                        .heads
+                        .iter()
+                        .filter(|h| h.sheet.as_ref().is_some_and(super::Sheet::has_dmabuf_active))
+                        .map(|h| h.id)
+                        .collect();
+                    for id in dmabuf_heads {
+                        self.release_slot_dmabuf(id);
+                        if let Some(slot) = self.slots.get_mut(&id) {
+                            slot.stale = true;
+                        }
+                    }
+                }
+                for slot in self.slots.values_mut() {
+                    slot.rejected_dmabuf_format = None;
+                }
                 self.sync_engine_limits();
             }
             "cpu_threads" => {
@@ -1023,6 +1057,7 @@ impl Daemon {
                 // A surface's layer and input region are set when it is made: make them anew.
                 let ids: Vec<u32> = self.display.heads.iter().map(|head| head.id).collect();
                 for id in ids {
+                    self.release_slot_dmabuf(id);
                     self.backend.invalidate_surface(id);
                     self.detach_shared_shm_head(id);
                     if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
@@ -1032,6 +1067,7 @@ impl Daemon {
                     if let Some(slot) = self.slots.get_mut(&id) {
                         slot.stale = true;
                         slot.last_shared_frame = (0, 0);
+                        slot.rejected_dmabuf_format = None;
                     }
                 }
                 self.prune_shared_shm();
@@ -1165,6 +1201,7 @@ impl Daemon {
                 }
             }
             Some(SlotMedia::Video(wallpaper)) => {
+                wallpaper.flush_direct_to_gl();
                 wallpaper.set_frame(drawn.frame());
                 wallpaper.draw(&mut gl.engine, &input, Some(frame.framebuffer()), size, true);
                 wallpaper.set_frame(own.frame());
@@ -1206,7 +1243,7 @@ fn write_snapshot(file: &Path, size: (u32, u32), rgba: &[u8], raw: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{asks_heap, daytime};
+    use super::{asks_heap, daytime, rate_change_needs_fork};
 
     #[test]
     fn the_heap_is_counted_for_who_asks_for_it_only() {
@@ -1226,5 +1263,19 @@ mod tests {
         let b = daytime();
         assert!((0.0..1.0).contains(&a), "a={a}");
         assert!((0.0..1.0).contains(&b), "b={b}");
+    }
+
+    #[test]
+    fn rate_look_fork_skips_noops_and_non_rate_keys() {
+        // Identical rate (e.g. `set look/rate = null` when already 1.0) must NOT fork.
+        assert!(!rate_change_needs_fork("rate", 1.0, 1.0));
+        assert!(!rate_change_needs_fork("rate", 0.5, 0.5));
+        // Actual rate change MUST fork the shared scene onto its own clock.
+        assert!(rate_change_needs_fork("rate", 1.0, 1.5));
+        assert!(rate_change_needs_fork("rate", 1.0, 0.0));
+        // Other look keys never fork shared scenes.
+        assert!(!rate_change_needs_fork("volume", 1.0, 0.5));
+        assert!(!rate_change_needs_fork("flip", 1.0, 2.0));
+        assert!(!rate_change_needs_fork("zoom", 1.0, 2.0));
     }
 }

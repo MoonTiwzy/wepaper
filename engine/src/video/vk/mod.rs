@@ -250,6 +250,76 @@ impl VkDecoder {
         self.max_width = max_width;
     }
 
+    /// Decode one encoded packet into display-ready YCbCr pictures without running compute
+    /// RGB conversion yet (enables pacing / dropping before allocating DMA-BUF surfaces).
+    ///
+    /// Every [`ReadyPicture`] pushed into `out` MUST be passed to either
+    /// [`Self::convert_picture`] or [`Self::discard_picture`] before further decodes rely
+    /// on its DPB / `AuxDst` slot being recycled.
+    pub fn decode_packet_raw(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        out: &mut Vec<ReadyPicture>,
+    ) -> Result<DecodeStatus, String> {
+        self.codec.decode_packet(data, pts_us, out)
+    }
+
+    /// Drain all buffered reorder pictures at end-of-stream without running compute conversion.
+    pub fn flush_raw(&mut self, out: &mut Vec<ReadyPicture>) -> Result<(), String> {
+        self.codec.flush(out)
+    }
+
+    /// Convert a single decoded [`ReadyPicture`] into a zero-copy DMA-BUF frame and
+    /// immediately release its display target back to the codec (on both success and error).
+    pub fn convert_picture(&mut self, pic: ReadyPicture) -> Result<VkOutputFrame, String> {
+        if pic.crop_w == 0 || pic.crop_h == 0 {
+            self.codec.finish_display(pic.target);
+            return Err("decoded picture has zero display dimensions".to_owned());
+        }
+        let (dst_w, dst_h) = compute_out_size((pic.crop_w, pic.crop_h), self.max_width);
+        let req = ConvertRequest {
+            target: pic.target,
+            crop_x: pic.crop_x,
+            crop_y: pic.crop_y,
+            crop_w: pic.crop_w,
+            crop_h: pic.crop_h,
+            dst_w,
+            dst_h,
+            sub_x: pic.sub_x,
+            sub_y: pic.sub_y,
+            bit_depth: pic.bit_depth,
+            full_range: pic.full_range,
+            matrix: pic.matrix,
+            siting: pic.siting,
+            flip_y: false,
+        };
+
+        let conv = {
+            let Some(sess) = self.codec.session_mut() else {
+                self.codec.finish_display(pic.target);
+                return Err("codec emitted ReadyPicture without an active VideoSession".to_owned());
+            };
+            self.compute.convert_to_dmabuf(sess, &mut self.output, &req)
+        };
+        // Compute fence has already signaled; release display target immediately regardless of outcome.
+        self.codec.finish_display(pic.target);
+
+        let frame = conv?;
+        Ok(VkOutputFrame {
+            desc: frame.desc,
+            owned_fds: frame.owned_fds,
+            token: frame.token,
+            pts_us: pic.pts_us,
+            native_size: (pic.crop_w, pic.crop_h),
+        })
+    }
+
+    /// Release a decoded [`ReadyPicture`] back to the codec without converting it to DMA-BUF.
+    pub fn discard_picture(&mut self, pic: ReadyPicture) {
+        self.codec.finish_display(pic.target);
+    }
+
     /// Decode one encoded packet and append every display-ready zero-copy DMA-BUF frame to `out`.
     pub fn decode_packet(
         &mut self,
@@ -258,7 +328,7 @@ impl VkDecoder {
         out: &mut Vec<VkOutputFrame>,
     ) -> Result<DecodeStatus, String> {
         let mut pics: Vec<ReadyPicture> = Vec::with_capacity(2);
-        let status = self.codec.decode_packet(data, pts_us, &mut pics)?;
+        let status = self.decode_packet_raw(data, pts_us, &mut pics)?;
         self.emit_pictures(&pics, out)?;
         Ok(status)
     }
@@ -266,7 +336,7 @@ impl VkDecoder {
     /// Drain all buffered reorder frames at end-of-stream into `out`.
     pub fn flush(&mut self, out: &mut Vec<VkOutputFrame>) -> Result<(), String> {
         let mut pics: Vec<ReadyPicture> = Vec::new();
-        self.codec.flush(&mut pics)?;
+        self.flush_raw(&mut pics)?;
         self.emit_pictures(&pics, out)
     }
 
@@ -280,7 +350,13 @@ impl VkDecoder {
         self.output.release(token);
     }
 
-    /// Total `VkDeviceMemory` bytes currently allocated by this decoder stream
+    /// Drain DMA-BUF `buffer_id`s destroyed by the output ring so OpenGL texture caches
+    /// can promptly drop their imported `EGLImage`s.
+    pub fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        self.output.take_evicted_buffers()
+    }
+
+    /// Total `DEVICE_LOCAL` `VkDeviceMemory` bytes currently allocated by this decoder stream
     /// (active [`VideoSession`] plus DMA-BUF [`OutputRing`]).
     pub fn vram_bytes(&self) -> u64 {
         let sess_bytes = self.codec.session().map_or(0, VideoSession::vram_bytes);
@@ -295,60 +371,16 @@ impl VkDecoder {
     }
 
     fn emit_pictures(&mut self, pics: &[ReadyPicture], out: &mut Vec<VkOutputFrame>) -> Result<(), String> {
-        for (idx, pic) in pics.iter().enumerate() {
-            if pic.crop_w == 0 || pic.crop_h == 0 {
-                for rem in &pics[idx..] {
-                    self.codec.finish_display(rem.target);
-                }
-                return Err("decoded picture has zero display dimensions".to_owned());
-            }
-            let (dst_w, dst_h) = compute_out_size((pic.crop_w, pic.crop_h), self.max_width);
-            let req = ConvertRequest {
-                target: pic.target,
-                crop_x: pic.crop_x,
-                crop_y: pic.crop_y,
-                crop_w: pic.crop_w,
-                crop_h: pic.crop_h,
-                dst_w,
-                dst_h,
-                sub_x: pic.sub_x,
-                sub_y: pic.sub_y,
-                bit_depth: pic.bit_depth,
-                full_range: pic.full_range,
-                matrix: pic.matrix,
-                siting: pic.siting,
-                flip_y: false,
-            };
-
-            let conv = {
-                let Some(sess) = self.codec.session_mut() else {
-                    for rem in &pics[idx..] {
-                        self.codec.finish_display(rem.target);
-                    }
-                    return Err("codec emitted ReadyPicture without an active VideoSession".to_owned());
-                };
-                self.compute.convert_to_dmabuf(sess, &mut self.output, &req)
-            };
-            // Compute fence has already signaled; release display target immediately regardless of outcome.
-            self.codec.finish_display(pic.target);
-
-            let frame = match conv {
-                Ok(f) => f,
+        for (idx, &pic) in pics.iter().enumerate() {
+            match self.convert_picture(pic) {
+                Ok(frame) => out.push(frame),
                 Err(err) => {
-                    for rem in &pics[idx + 1..] {
-                        self.codec.finish_display(rem.target);
+                    for &rem in &pics[idx + 1..] {
+                        self.discard_picture(rem);
                     }
                     return Err(err);
                 }
-            };
-
-            out.push(VkOutputFrame {
-                desc: frame.desc,
-                owned_fds: frame.owned_fds,
-                token: frame.token,
-                pts_us: pic.pts_us,
-                native_size: (pic.crop_w, pic.crop_h),
-            });
+            }
         }
         Ok(())
     }

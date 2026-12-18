@@ -540,6 +540,44 @@ impl Gl {
         started.elapsed()
     }
 
+    /// Inserts a non-blocking GPU fence sync object and flushes the GL command stream so
+    /// callers can retire shared DMA-BUF textures once prior draws finish.
+    ///
+    /// Returns `None` on software renderers (whose draws complete synchronously) or if
+    /// the driver declines to allocate a sync object.
+    pub fn fence_sync(&self) -> Option<glow::Fence> {
+        if self.0.caps.software {
+            return None;
+        }
+        // SAFETY: creates a fence sync object and flushes on the current GL context.
+        unsafe {
+            let fence = self.0.raw.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok()?;
+            self.0.raw.flush();
+            Some(fence)
+        }
+    }
+
+    /// Checks without blocking (`timeout = 0`) whether `fence` has signaled.
+    ///
+    /// Treats `GL_WAIT_FAILED` as signaled so a broken fence never pins a DMA-BUF forever.
+    pub fn poll_sync_signaled(&self, fence: glow::Fence) -> bool {
+        // SAFETY: `fence` is a live sync object created on this context.
+        unsafe {
+            matches!(
+                self.0.raw.client_wait_sync(fence, 0, 0),
+                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED | glow::WAIT_FAILED
+            )
+        }
+    }
+
+    /// Deletes a fence sync object created by [`fence_sync`](Self::fence_sync).
+    pub fn delete_sync(&self, fence: glow::Fence) {
+        // SAFETY: `fence` is a live sync object created on this context and is not used again.
+        unsafe {
+            self.0.raw.delete_sync(fence);
+        }
+    }
+
     /// Sets how draws blend.
     pub fn set_blend(&self, blend: Blend) {
         let mut state = self.0.state.borrow_mut();

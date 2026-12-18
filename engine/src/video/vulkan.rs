@@ -8,7 +8,7 @@
 //! texture, `libmpv.so.2` is never loaded.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::fs::File;
@@ -27,10 +27,10 @@ use crate::gpu::{
 };
 
 use super::demux::{self, Codec, Demuxer, Packet, VideoInfo};
-use super::stream::{VideoOptions, Waker, clamp_dimensions};
+use super::stream::{DirectDmaBuf, VideoOptions, Waker, clamp_dimensions};
 use super::tape;
 use super::vk::device::VkContext;
-use super::vk::{DecodeStatus, VkCodec, VkDecoder, VkOutputFrame};
+use super::vk::{DecodeStatus, ReadyPicture, VkCodec, VkDecoder, VkOutputFrame};
 
 /// Drift deadband (seconds) within which video runs at nominal rate without slew.
 const AV_DEADBAND_SECS: f64 = 0.025;
@@ -50,6 +50,9 @@ const DEFAULT_FRAME_STEP_US: i64 = 33_333;
 /// Bounded wait used ONLY on rare Tier-3 restore-on-forced-draw paths (`Request::Snapshot`
 /// or paused-scene uncover) so the resumed frame is imported on the first draw pass.
 const TIER3_RESTORE_WAIT: Duration = Duration::from_millis(500);
+/// Lead time before a frame's pacing deadline at which compute conversion runs, keeping
+/// decoded pictures in DPB until just before presentation (0 extra `OutputRing` VRAM while sleeping).
+const PRE_CONVERT_LEAD: Duration = Duration::from_millis(2);
 
 /// Returns `true` when `libvulkan.so.1` (or `libvulkan.so`) can be loaded dynamically.
 ///
@@ -337,6 +340,11 @@ pub(crate) trait VulkanDecodeSession {
     }
     /// Returns a previously leased output-ring slot token to the decoder for reuse.
     fn release_token(&mut self, token: u64);
+    /// Drains DMA-BUF `buffer_id`s destroyed by the output ring so OpenGL texture caches
+    /// can promptly drop their imported `EGLImage`s without pinning freed BOs.
+    fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
     /// Pauses or resumes decoding and pacing.
     fn set_paused(&mut self, paused: bool);
     /// Updates the maximum output width applied by the YUV->BGRA compute shader.
@@ -386,6 +394,7 @@ struct WorkerState {
     max_width_dirty: bool,
     force_redraw: bool,
     released_tokens: Vec<u64>,
+    evicted_buffers: Vec<u64>,
     latest: Option<VulkanFrame>,
     terminal: Option<WorkerTerminal>,
 }
@@ -406,6 +415,25 @@ impl WorkerShared {
         }
     }
 
+    fn push_evicted_buffers(&self, evicted: Vec<u64>) {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for id in evicted {
+            if id != 0 && !st.evicted_buffers.contains(&id) {
+                st.evicted_buffers.push(id);
+            }
+        }
+    }
+
+    fn drain_evicted_from_decoder(&self, decoder: &mut VkDecoder) {
+        let evicted = decoder.take_evicted_buffers();
+        if !evicted.is_empty() {
+            self.push_evicted_buffers(evicted);
+        }
+    }
+
     fn drain_released_tokens(&self, decoder: &mut VkDecoder, scratch: &mut Vec<u64>) {
         scratch.clear();
         if let Ok(mut st) = self.state.lock()
@@ -413,10 +441,14 @@ impl WorkerShared {
         {
             std::mem::swap(&mut st.released_tokens, scratch);
         }
-        for tok in scratch.drain(..) {
-            if tok != 0 {
-                decoder.release_buffer(tok);
+        if !scratch.is_empty() {
+            for tok in scratch.drain(..) {
+                if tok != 0 {
+                    decoder.release_buffer(tok);
+                }
             }
+            self.drain_evicted_from_decoder(decoder);
+            self.vram_bytes.store(decoder.vram_bytes(), Ordering::Release);
         }
     }
 
@@ -431,6 +463,7 @@ impl WorkerShared {
                 decoder.release_buffer(old.token);
             }
             drop(old.owned_fds);
+            self.drain_evicted_from_decoder(decoder);
         }
         self.cv.notify_all();
         self.notify_waker();
@@ -490,9 +523,11 @@ fn run_decode_worker(
     start_secs: f64,
 ) {
     let mut packet = Packet::default();
-    let mut ready: VecDeque<VkOutputFrame> = VecDeque::with_capacity(4);
-    let mut decode_batch: Vec<VkOutputFrame> = Vec::with_capacity(4);
+    let mut ready: VecDeque<ReadyPicture> = VecDeque::with_capacity(4);
+    let mut decode_batch: Vec<ReadyPicture> = Vec::with_capacity(4);
     let mut token_scratch: Vec<u64> = Vec::with_capacity(8);
+    // Holds an already-converted frame only if paused inside the <= 2ms post-convert window.
+    let mut pending_converted: Option<(VkOutputFrame, i64, i64)> = None;
 
     let mut clock = PacingClock::new(info.frame_rate);
     let mut loop_base_us: i64 = 0;
@@ -500,6 +535,7 @@ fn run_decode_worker(
     let mut frames_in_pass: u64 = 0;
     let mut produced_any = false;
     let mut did_idle_trim = false;
+    let mut preroll_rewound = false;
 
     let mut preroll_target_us: i64 = if start_secs.is_finite() && start_secs > 0.001 {
         let target = Duration::from_secs_f64(start_secs);
@@ -512,7 +548,6 @@ fn run_decode_worker(
     } else {
         0
     };
-    let mut preroll_hold: Option<VkOutputFrame> = None;
 
     let update_vram = |dec: &VkDecoder| {
         shared.vram_bytes.store(dec.vram_bytes(), Ordering::Release);
@@ -533,6 +568,7 @@ fn run_decode_worker(
                 st.max_width_dirty = false;
                 drop(st);
                 decoder.set_max_width(mw);
+                shared.drain_evicted_from_decoder(&mut decoder);
                 update_vram(&decoder);
                 continue 'worker;
             }
@@ -542,6 +578,7 @@ fn run_decode_worker(
                     did_idle_trim = true;
                     drop(st);
                     decoder.trim_idle();
+                    shared.drain_evicted_from_decoder(&mut decoder);
                     demuxer.idle();
                     clock.reset();
                     update_vram(&decoder);
@@ -569,7 +606,26 @@ fn run_decode_worker(
             (st.paused || st.rate <= 0.0, st.rate, st.slew, st.force_redraw)
         };
 
-        // Fill local ready queue from demuxer + Vulkan Video decoder when empty.
+        // If a frame was converted just before a pause arrived, publish it immediately on resume/redraw.
+        if let Some((frame, pass_pts_us, continuous_pts_us)) = pending_converted.take() {
+            clock.reset();
+            let _ = clock.next_deadline(continuous_pts_us, Instant::now(), rate, slew);
+            let published = VulkanFrame {
+                desc: frame.desc,
+                owned_fds: frame.owned_fds,
+                token: frame.token,
+                pts_secs: pass_pts_us as f64 / 1_000_000.0,
+                native_size: frame.native_size,
+                frame_rate: info.frame_rate,
+            };
+            produced_any = true;
+            shared.publish_frame(published, &mut decoder);
+            update_vram(&decoder);
+            continue 'worker;
+        }
+
+        // Fill local `ReadyPicture` queue from demuxer + Vulkan Video decoder without running
+        // compute conversion yet (0 extra OutputRing VRAM while pictures wait in DPB).
         while ready.is_empty() {
             shared.drain_released_tokens(&mut decoder, &mut token_scratch);
             if shared.state.lock().is_ok_and(|st| st.stop) {
@@ -577,8 +633,11 @@ fn run_decode_worker(
             }
             decode_batch.clear();
             match demuxer.next_packet_into(&mut packet) {
-                Ok(true) => match decoder.decode_packet(&packet.data, packet.pts_us, &mut decode_batch) {
+                Ok(true) => match decoder.decode_packet_raw(&packet.data, packet.pts_us, &mut decode_batch) {
                     Ok(DecodeStatus::Unsupported) => {
+                        for pic in decode_batch.drain(..) {
+                            decoder.discard_picture(pic);
+                        }
                         shared.publish_terminal(WorkerTerminal::Fallback(format!(
                             "{} stream profile/resolution unsupported by Vulkan Video",
                             decoder.codec().name()
@@ -590,6 +649,9 @@ fn run_decode_worker(
                         update_vram(&decoder);
                     }
                     Err(err) => {
+                        for pic in decode_batch.drain(..) {
+                            decoder.discard_picture(pic);
+                        }
                         let terminal = if produced_any {
                             WorkerTerminal::Fallback(format!("vulkan decode error: {err}"))
                         } else {
@@ -601,7 +663,10 @@ fn run_decode_worker(
                 },
                 Ok(false) => {
                     // End of pass: flush remaining B-frame reorder queue first.
-                    if let Err(err) = decoder.flush(&mut decode_batch) {
+                    if let Err(err) = decoder.flush_raw(&mut decode_batch) {
+                        for pic in decode_batch.drain(..) {
+                            decoder.discard_picture(pic);
+                        }
                         shared
                             .publish_terminal(WorkerTerminal::Fallback(format!("vulkan flush error: {err}")));
                         break 'worker;
@@ -611,13 +676,27 @@ fn run_decode_worker(
                         update_vram(&decoder);
                         break;
                     }
-                    // If preroll target overshot EOF, emit the final held preroll frame now.
-                    if let Some(held) = preroll_hold.take() {
-                        preroll_target_us = 0;
-                        ready.push_back(held);
-                        break;
-                    }
                     if frames_in_pass == 0 && !produced_any {
+                        // If a resume/seek target landed past the last frame, wrap cleanly once to Frame 0.
+                        if preroll_target_us > 0 && !preroll_rewound {
+                            preroll_rewound = true;
+                            preroll_target_us = 0;
+                            if let Err(err) = demuxer.rewind() {
+                                shared.publish_terminal(WorkerTerminal::Fallback(format!(
+                                    "demux rewind after preroll failed: {err}"
+                                )));
+                                break 'worker;
+                            }
+                            if let Err(err) = decoder.reset() {
+                                shared.publish_terminal(WorkerTerminal::Fallback(format!(
+                                    "vulkan reset after preroll failed: {err}"
+                                )));
+                                break 'worker;
+                            }
+                            shared.drain_evicted_from_decoder(&mut decoder);
+                            update_vram(&decoder);
+                            continue;
+                        }
                         shared.publish_terminal(WorkerTerminal::Fallback(
                             "vulkan video produced zero frames".to_owned(),
                         ));
@@ -650,6 +729,7 @@ fn run_decode_worker(
                         )));
                         break 'worker;
                     }
+                    shared.drain_evicted_from_decoder(&mut decoder);
                     update_vram(&decoder);
                 }
                 Err(err) => {
@@ -659,50 +739,43 @@ fn run_decode_worker(
             }
         }
 
-        let Some(frame) = ready.pop_front() else {
+        let Some(pic) = ready.pop_front() else {
             continue 'worker;
         };
 
-        // Preroll drop until `start_secs` is reached (holding the latest frame in case of short clip).
-        if preroll_target_us > 0 && frame.pts_us < preroll_target_us {
-            if let Some(prev) = preroll_hold.replace(frame) {
-                if prev.token != 0 {
-                    decoder.release_buffer(prev.token);
-                }
-                drop(prev.owned_fds);
-            }
+        // Preroll skip until `start_secs`: discard directly in DPB without compute or OutputRing alloc.
+        if preroll_target_us > 0 && pic.pts_us < preroll_target_us {
+            decoder.discard_picture(pic);
             continue 'worker;
-        }
-        if let Some(prev) = preroll_hold.take() {
-            if prev.token != 0 {
-                decoder.release_buffer(prev.token);
-            }
-            drop(prev.owned_fds);
         }
         preroll_target_us = 0;
 
-        let pass_pts_us = frame.pts_us.max(0);
+        let pass_pts_us = pic.pts_us.max(0);
         last_pass_pts_us = last_pass_pts_us.max(pass_pts_us);
         frames_in_pass += 1;
         let continuous_pts_us = loop_base_us.saturating_add(pass_pts_us);
 
-        // Pace frames on wall-clock schedule when playing (Frame 0 and paused redraws publish immediately).
+        // Stage 1 & 2: pace while picture sits in DPB until `PRE_CONVERT_LEAD` (~2ms) before
+        // deadline, draining released tokens and waiting while `st.latest` is still unconsumed.
+        let mut cur_rate = rate;
+        let mut cur_slew = slew;
+        let mut clock_advanced = false;
+        let mut forced_mid_pace = force_redraw;
+
         if produced_any && !paused && !force_redraw {
-            let mut cur_rate = rate;
-            let mut cur_slew = slew;
             loop {
                 let now = Instant::now();
                 let Some(deadline) = clock.next_deadline(continuous_pts_us, now, cur_rate, cur_slew) else {
+                    clock_advanced = true;
                     break;
                 };
-                let wait = deadline.saturating_duration_since(now);
+                let convert_at = deadline.checked_sub(PRE_CONVERT_LEAD).unwrap_or(now);
+                let wait = convert_at.saturating_duration_since(now);
+
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.stop {
-                    if frame.token != 0 {
-                        drop(st);
-                        decoder.release_buffer(frame.token);
-                        drop(frame.owned_fds);
-                    }
+                    drop(st);
+                    decoder.discard_picture(pic);
                     break 'worker;
                 }
                 if !st.released_tokens.is_empty() {
@@ -713,15 +786,27 @@ fn run_decode_worker(
                             decoder.release_buffer(tok);
                         }
                     }
+                    shared.drain_evicted_from_decoder(&mut decoder);
+                    update_vram(&decoder);
+                    continue;
+                }
+                if st.max_width_dirty {
+                    let mw = st.max_width;
+                    st.max_width_dirty = false;
+                    drop(st);
+                    decoder.set_max_width(mw);
+                    shared.drain_evicted_from_decoder(&mut decoder);
+                    update_vram(&decoder);
                     continue;
                 }
                 if st.force_redraw {
+                    forced_mid_pace = true;
                     break;
                 }
                 if st.paused || st.rate <= 0.0 {
-                    // Paused mid-pacing-sleep: hold the frame in `ready` instead of publishing early.
+                    // Paused mid-pacing-sleep: hold `pic` in `ready` without allocating an OutputRing slot.
                     drop(st);
-                    ready.push_front(frame);
+                    ready.push_front(pic);
                     continue 'worker;
                 }
                 if (st.rate - cur_rate).abs() > 1e-4 || (st.slew - cur_slew).abs() > 1e-4 {
@@ -729,26 +814,134 @@ fn run_decode_worker(
                     cur_slew = st.slew;
                     continue;
                 }
+                if wait.is_zero() {
+                    // Within `PRE_CONVERT_LEAD` of deadline: if the previous frame is still unconsumed
+                    // in `st.latest`, wait up to `deadline` so the main thread can take it and release
+                    // its buffer back into the 2-slot OutputRing before we convert the next frame.
+                    let remain = deadline.saturating_duration_since(Instant::now());
+                    if st.latest.is_some() && !remain.is_zero() {
+                        let (st_after, _) =
+                            shared.cv.wait_timeout(st, remain).unwrap_or_else(|e| e.into_inner());
+                        if st_after.stop {
+                            drop(st_after);
+                            decoder.discard_picture(pic);
+                            break 'worker;
+                        }
+                        if (st_after.paused || st_after.rate <= 0.0) && !st_after.force_redraw {
+                            drop(st_after);
+                            ready.push_front(pic);
+                            continue 'worker;
+                        }
+                        cur_rate = st_after.rate;
+                        cur_slew = st_after.slew;
+                        continue;
+                    }
+                    break;
+                }
                 let (st_after, _) = shared.cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
                 if st_after.stop {
-                    if frame.token != 0 {
-                        drop(st_after);
-                        decoder.release_buffer(frame.token);
-                        drop(frame.owned_fds);
-                    }
+                    drop(st_after);
+                    decoder.discard_picture(pic);
                     break 'worker;
                 }
                 if (st_after.paused || st_after.rate <= 0.0) && !st_after.force_redraw {
                     drop(st_after);
-                    ready.push_front(frame);
+                    ready.push_front(pic);
                     continue 'worker;
                 }
                 cur_rate = st_after.rate;
                 cur_slew = st_after.slew;
             }
-        } else {
-            // Anchor pacing clock at Frame 0 / forced redraw.
-            let _ = clock.next_deadline(continuous_pts_us, Instant::now(), rate, slew);
+        }
+
+        // Stage 3: drain any just-arrived tokens, then convert ONE picture to DMA-BUF.
+        shared.drain_released_tokens(&mut decoder, &mut token_scratch);
+        let frame = match decoder.convert_picture(pic) {
+            Ok(frame) => {
+                shared.drain_evicted_from_decoder(&mut decoder);
+                update_vram(&decoder);
+                frame
+            }
+            Err(err) => {
+                shared.drain_evicted_from_decoder(&mut decoder);
+                shared.publish_terminal(WorkerTerminal::Fallback(format!(
+                    "vulkan compute convert error: {err}"
+                )));
+                break 'worker;
+            }
+        };
+
+        // Stage 4: finish any remaining <= 2ms wait up to exact deadline (and advance clock once).
+        if !clock_advanced {
+            if produced_any && !paused && !forced_mid_pace {
+                loop {
+                    let now = Instant::now();
+                    let Some(deadline) = clock.next_deadline(continuous_pts_us, now, cur_rate, cur_slew)
+                    else {
+                        break;
+                    };
+                    let wait = deadline.saturating_duration_since(now);
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stop {
+                        drop(st);
+                        if frame.token != 0 {
+                            decoder.release_buffer(frame.token);
+                        }
+                        drop(frame.owned_fds);
+                        break 'worker;
+                    }
+                    if !st.released_tokens.is_empty() {
+                        std::mem::swap(&mut st.released_tokens, &mut token_scratch);
+                        drop(st);
+                        for tok in token_scratch.drain(..) {
+                            if tok != 0 {
+                                decoder.release_buffer(tok);
+                            }
+                        }
+                        shared.drain_evicted_from_decoder(&mut decoder);
+                        update_vram(&decoder);
+                        continue;
+                    }
+                    if st.force_redraw {
+                        drop(st);
+                        clock.reset();
+                        let _ = clock.next_deadline(continuous_pts_us, Instant::now(), cur_rate, cur_slew);
+                        break;
+                    }
+                    if st.paused || st.rate <= 0.0 {
+                        drop(st);
+                        pending_converted = Some((frame, pass_pts_us, continuous_pts_us));
+                        continue 'worker;
+                    }
+                    if (st.rate - cur_rate).abs() > 1e-4 || (st.slew - cur_slew).abs() > 1e-4 {
+                        cur_rate = st.rate;
+                        cur_slew = st.slew;
+                        continue;
+                    }
+                    let (st_after, _) = shared.cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
+                    if st_after.stop {
+                        drop(st_after);
+                        if frame.token != 0 {
+                            decoder.release_buffer(frame.token);
+                        }
+                        drop(frame.owned_fds);
+                        break 'worker;
+                    }
+                    if (st_after.paused || st_after.rate <= 0.0) && !st_after.force_redraw {
+                        drop(st_after);
+                        pending_converted = Some((frame, pass_pts_us, continuous_pts_us));
+                        continue 'worker;
+                    }
+                    cur_rate = st_after.rate;
+                    cur_slew = st_after.slew;
+                }
+            } else {
+                // Anchor pacing clock at Frame 0 or forced redraw.
+                if forced_mid_pace {
+                    clock.reset();
+                }
+                let _ = clock.next_deadline(continuous_pts_us, Instant::now(), cur_rate, cur_slew);
+            }
         }
 
         let published = VulkanFrame {
@@ -764,25 +957,19 @@ fn run_decode_worker(
         update_vram(&decoder);
     }
 
-    // Drain every remaining buffer token and unconsumed mailbox frame before dropping `decoder`
-    // and its `Arc<VkContext>` clone so Vulkan destroys cleanly to exact 0 MiB VRAM.
-    if let Some(prev) = preroll_hold.take() {
-        if prev.token != 0 {
-            decoder.release_buffer(prev.token);
-        }
-        drop(prev.owned_fds);
+    // Discard every unconsumed DPB picture and release every queued DMA-BUF token before
+    // dropping `decoder` and its `Arc<VkContext>` clone so Vulkan destroys to exact 0 MiB VRAM.
+    for pic in ready.drain(..) {
+        decoder.discard_picture(pic);
     }
-    for f in ready.drain(..) {
-        if f.token != 0 {
-            decoder.release_buffer(f.token);
-        }
-        drop(f.owned_fds);
+    for pic in decode_batch.drain(..) {
+        decoder.discard_picture(pic);
     }
-    for f in decode_batch.drain(..) {
-        if f.token != 0 {
-            decoder.release_buffer(f.token);
+    if let Some((frame, _, _)) = pending_converted.take() {
+        if frame.token != 0 {
+            decoder.release_buffer(frame.token);
         }
-        drop(f.owned_fds);
+        drop(frame.owned_fds);
     }
     let leftover = {
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -800,6 +987,7 @@ fn run_decode_worker(
             decoder.release_buffer(tok);
         }
     }
+    shared.drain_evicted_from_decoder(&mut decoder);
     drop(decoder);
     drop(demuxer);
     shared.vram_bytes.store(0, Ordering::Release);
@@ -892,6 +1080,7 @@ impl NativeVulkanSession {
                 max_width_dirty: false,
                 force_redraw: paused,
                 released_tokens: Vec::with_capacity(4),
+                evicted_buffers: Vec::with_capacity(4),
                 latest: None,
                 terminal: None,
             }),
@@ -960,6 +1149,14 @@ impl VulkanDecodeSession for NativeVulkanSession {
             }
             worker.shared.cv.notify_one();
         }
+    }
+
+    fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        let Some(worker) = &self.worker else {
+            return Vec::new();
+        };
+        let mut st = worker.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.evicted_buffers.is_empty() { Vec::new() } else { std::mem::take(&mut st.evicted_buffers) }
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -1089,6 +1286,7 @@ fn wait_worker_frame(shared: &WorkerShared, force_redraw: bool, timeout: Duratio
         if st.terminal.is_none() {
             shared.fresh.store(false, Ordering::Release);
         }
+        shared.cv.notify_one();
         return VulkanPollOutcome::Frame(frame);
     }
     if let Some(term) = st.terminal.take() {
@@ -1232,11 +1430,152 @@ impl VulkanDevicePool {
     }
 }
 
-/// Active output-ring lease held while the imported `GL_TEXTURE_2D` is on screen.
-struct DisplayedLease {
+/// Latest decoded DMA-BUF frame leased by [`VulkanBackend`], shared cleanly between
+/// OpenGL rendering and zero-GL direct `zwp_linux_dmabuf_v1` Wayland presentation.
+struct CurrentFrame {
+    desc: DmaBufDesc,
+    owned_fds: Vec<OwnedFd>,
     token: u64,
-    /// Keeps the DMA-BUF fds alive until replaced or destroyed.
+    native_size: (u32, u32),
+    gl_imported: bool,
+    gl_fence: Option<glow::Fence>,
+}
+
+/// Superseded output-ring lease waiting for prior OpenGL draws to finish before
+/// returning its token to the 2-buffer `OutputRing`.
+struct RetiringGlLease {
+    token: u64,
+    fence: glow::Fence,
     _owned_fds: Vec<OwnedFd>,
+}
+
+/// Maximum evicted DMA-BUF `buffer_id`s retained in [`EvictedIdQueue`] awaiting drain by
+/// the Wayland direct-presentation cache (`DmabufBufferCache`).
+const MAX_PENDING_EVICTED_IDS: usize = 64;
+
+/// Bounded, deduplicated FIFO queue of destroyed `OutputRing` DMA-BUF `buffer_id`s
+/// forwarded from the decode worker to the compositor's `wl_buffer` cache.
+#[derive(Debug, Default)]
+struct EvictedIdQueue {
+    ids: Vec<u64>,
+}
+
+impl EvictedIdQueue {
+    fn push(&mut self, id: u64) {
+        if id == 0 || self.ids.contains(&id) {
+            return;
+        }
+        if self.ids.len() >= MAX_PENDING_EVICTED_IDS {
+            self.ids.remove(0);
+        }
+        self.ids.push(id);
+    }
+
+    fn extend(&mut self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            self.push(id);
+        }
+    }
+
+    fn take(&mut self) -> Vec<u64> {
+        if self.ids.is_empty() { Vec::new() } else { std::mem::take(&mut self.ids) }
+    }
+}
+
+/// Pure-CPU refcount table tracking active Wayland `DirectDmaBuf` holds per `token`
+/// across one or more outputs (e.g. dual monitors presenting the same frame).
+#[derive(Debug, Default)]
+struct DirectHoldTracker {
+    entries: Vec<(u64, u32)>,
+}
+
+impl DirectHoldTracker {
+    fn pin(&mut self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        if let Some((_, count)) = self.entries.iter_mut().find(|(t, _)| *t == token) {
+            *count = count.saturating_add(1);
+        } else {
+            self.entries.push((token, 1));
+        }
+    }
+
+    /// Decrements `token`'s direct hold count, returning `true` only when `token` was
+    /// tracked and its refcount just dropped to `0`.
+    fn release(&mut self, token: u64) -> bool {
+        let Some(pos) = self.entries.iter().position(|(t, _)| *t == token) else {
+            return false;
+        };
+        if self.entries[pos].1 > 1 {
+            self.entries[pos].1 -= 1;
+            false
+        } else {
+            self.entries.swap_remove(pos);
+            true
+        }
+    }
+
+    fn is_held(&self, token: u64) -> bool {
+        self.entries.iter().any(|&(t, count)| t == token && count > 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn drain_tokens(&mut self) -> Vec<u64> {
+        self.entries.drain(..).map(|(t, _)| t).collect()
+    }
+}
+
+/// Pure-CPU guard deciding whether `VulkanBackend::trim_paused` may tear down the
+/// decode session and `VkContext` without invalidating live direct-DMA-BUF `wl_buffer`s.
+fn can_trim_paused(ended: bool, paused: bool, trimmed: bool, has_direct_holds: bool) -> bool {
+    !ended && paused && !trimmed && !has_direct_holds
+}
+
+/// Read-only presence probe for the cached GL texture (never flips `gl_sampled_since_fence`).
+fn probe_gl_texture<T>(slot: Option<&T>) -> bool {
+    slot.is_some()
+}
+
+/// Borrowing accessor for the cached GL texture that records sampling in `sampled_flag`.
+fn borrow_gl_texture<'a, T>(slot: Option<&'a T>, sampled_flag: &Cell<bool>) -> Option<&'a T> {
+    let tex = slot?;
+    sampled_flag.set(true);
+    Some(tex)
+}
+
+/// Duplicates `src_fds` (`F_DUPFD_CLOEXEC`) and remaps `desc.planes[..plane_count]` to
+/// point at the freshly owned descriptors for independent direct Wayland attachment.
+fn clone_dmabuf_fds(
+    mut desc: DmaBufDesc,
+    src_fds: &[OwnedFd],
+) -> Result<(DmaBufDesc, Vec<OwnedFd>), std::io::Error> {
+    let mut new_fds = Vec::with_capacity(src_fds.len());
+    for fd in src_fds {
+        new_fds.push(fd.try_clone()?);
+    }
+    let plane_count = usize::from(desc.plane_count).min(desc.planes.len());
+    for plane in &mut desc.planes[..plane_count] {
+        if let Some(idx) = src_fds.iter().position(|f| f.as_raw_fd() == plane.fd) {
+            plane.fd = new_fds[idx].as_raw_fd();
+        }
+    }
+    Ok((desc, new_fds))
+}
+
+/// Pure-CPU predicate deciding whether `token` is free to return to `OutputRing`.
+fn token_is_pinned(
+    token: u64,
+    current_token: Option<u64>,
+    direct_holds: &DirectHoldTracker,
+    retiring_gl_tokens: impl IntoIterator<Item = u64>,
+) -> bool {
+    current_token == Some(token)
+        || direct_holds.is_held(token)
+        || retiring_gl_tokens.into_iter().any(|t| t == token)
 }
 
 /// Zero-CUDA Vulkan Video backend for one [`super::VideoStream`].
@@ -1245,9 +1584,14 @@ pub(crate) struct VulkanBackend {
     pool: Rc<RefCell<VulkanDevicePool>>,
     session: Box<dyn VulkanDecodeSession>,
     dmabuf_cache: DmaBufTextureCache,
-    /// Imported DMA-BUF `buffer_id`s tracked so Tier-1 pause can evict non-active entries.
-    cached_buffer_ids: Vec<u64>,
-    displayed: Option<DisplayedLease>,
+    current: Option<CurrentFrame>,
+    direct_holds: DirectHoldTracker,
+    pending_evicted_dmabuf_ids: EvictedIdQueue,
+    retiring_gl: Vec<RetiringGlLease>,
+    /// Set whenever `texture()` is borrowed; cleared by `mark_gl_drawn()` so scene video
+    /// textures (which sample `texture()` without calling `mark_gl_drawn()`) still get a
+    /// protective `GLsync` fence on frame retirement.
+    gl_sampled_since_fence: Cell<bool>,
     audio_companion: Option<Sound>,
     path: PathBuf,
     audio_wanted: bool,
@@ -1321,8 +1665,11 @@ impl VulkanBackend {
             pool: pool.clone(),
             session,
             dmabuf_cache: DmaBufTextureCache::new(),
-            cached_buffer_ids: Vec::with_capacity(8),
-            displayed: None,
+            current: None,
+            direct_holds: DirectHoldTracker::default(),
+            pending_evicted_dmabuf_ids: EvictedIdQueue::default(),
+            retiring_gl: Vec::with_capacity(4),
+            gl_sampled_since_fence: Cell::new(false),
             audio_companion: None,
             path: path.to_owned(),
             audio_wanted: options.audio && options.volume > 0.0,
@@ -1359,13 +1706,143 @@ impl VulkanBackend {
         self.accounted_vram = new_bytes;
     }
 
-    fn release_displayed(&mut self) {
-        if let Some(prev) = self.displayed.take() {
-            if prev.token != 0 {
-                self.session.release_token(prev.token);
-            }
-            drop(prev._owned_fds);
+    fn is_token_pinned(&self, token: u64) -> bool {
+        token_is_pinned(
+            token,
+            self.current.as_ref().map(|c| c.token),
+            &self.direct_holds,
+            self.retiring_gl.iter().map(|r| r.token),
+        )
+    }
+
+    fn release_token_if_unpinned(&mut self, token: u64) {
+        if token != 0 && !self.is_token_pinned(token) {
+            self.session.release_token(token);
         }
+    }
+
+    /// Drains destroyed `OutputRing` buffer IDs into `DmaBufTextureCache::evict` AND queues
+    /// them for the Wayland direct-presentation `wl_buffer` cache (`take_evicted_dmabuf_ids`),
+    /// preventing zombie DMA-BUF BO pinning in both GL and direct modes; also refreshes
+    /// `MemoryClass::Video` accounting.
+    fn sync_live_vram_and_evictions(&mut self) {
+        let evicted = self.session.take_evicted_buffers();
+        if !evicted.is_empty() {
+            let evict_gl = !self.dmabuf_cache.is_empty();
+            for id in evicted {
+                if evict_gl {
+                    self.dmabuf_cache.evict(id);
+                }
+                self.pending_evicted_dmabuf_ids.push(id);
+            }
+        }
+        if !self.trimmed && !self.ended {
+            let vram = self.session.vram_bytes();
+            self.sync_vram_accounting(vram);
+        }
+    }
+
+    /// Drains all destroyed `OutputRing` DMA-BUF `buffer_id`s queued for Wayland
+    /// `DmabufBufferCache` eviction (pulling any fresh worker evictions first).
+    pub(crate) fn take_evicted_dmabuf_ids(&mut self) -> Vec<u64> {
+        self.sync_live_vram_and_evictions();
+        self.pending_evicted_dmabuf_ids.take()
+    }
+
+    /// Non-blocking poll of any in-flight `GLsync` fences on superseded frames, releasing
+    /// their `OutputRing` tokens as soon as the GPU finishes sampling them.
+    fn drain_retiring_gl(&mut self) {
+        if self.retiring_gl.is_empty() {
+            return;
+        }
+        let mut released_tokens = Vec::new();
+        let mut i = 0;
+        while i < self.retiring_gl.len() {
+            if self.gl.poll_sync_signaled(self.retiring_gl[i].fence) {
+                let done = self.retiring_gl.swap_remove(i);
+                self.gl.delete_sync(done.fence);
+                drop(done._owned_fds);
+                released_tokens.push(done.token);
+            } else {
+                i += 1;
+            }
+        }
+        for token in released_tokens {
+            self.release_token_if_unpinned(token);
+        }
+    }
+
+    /// Retires a superseded `CurrentFrame`, gating its `OutputRing` token release behind
+    /// `GLsync` completion if OpenGL sampled it and behind `direct_holds` if Wayland still
+    /// scans it out.
+    fn retire_current(&mut self, prev: CurrentFrame) {
+        let sampled_after_fence = self.gl_sampled_since_fence.replace(false);
+        if prev.gl_imported {
+            if !sampled_after_fence {
+                if let Some(fence) = prev.gl_fence {
+                    if self.gl.poll_sync_signaled(fence) {
+                        self.gl.delete_sync(fence);
+                    } else {
+                        self.retiring_gl.push(RetiringGlLease {
+                            token: prev.token,
+                            fence,
+                            _owned_fds: prev.owned_fds,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                if let Some(old_fence) = prev.gl_fence {
+                    self.gl.delete_sync(old_fence);
+                }
+                if let Some(fence) = self.gl.fence_sync() {
+                    self.retiring_gl.push(RetiringGlLease {
+                        token: prev.token,
+                        fence,
+                        _owned_fds: prev.owned_fds,
+                    });
+                    return;
+                }
+            }
+        } else if let Some(old_fence) = prev.gl_fence {
+            self.gl.delete_sync(old_fence);
+        }
+        drop(prev.owned_fds);
+        self.release_token_if_unpinned(prev.token);
+    }
+
+    /// Mandatory teardown order before `teardown_for_pause` / `VkDevice` destroy:
+    /// delete all `GLsync` fences, clear `DmaBufTextureCache` + `glFinish`, then release
+    /// every unique leased token back to `OutputRing`.
+    fn teardown_leases_and_gl(&mut self) {
+        self.gl_sampled_since_fence.set(false);
+        let mut tokens: Vec<u64> = Vec::with_capacity(4);
+        let mut push_unique = |tok: u64| {
+            if tok != 0 && !tokens.contains(&tok) {
+                tokens.push(tok);
+            }
+        };
+        let prev_current = self.current.take();
+        if let Some(cur) = &prev_current {
+            if let Some(fence) = cur.gl_fence {
+                self.gl.delete_sync(fence);
+            }
+            push_unique(cur.token);
+        }
+        for lease in self.retiring_gl.drain(..) {
+            self.gl.delete_sync(lease.fence);
+            push_unique(lease.token);
+        }
+        for tok in self.direct_holds.drain_tokens() {
+            push_unique(tok);
+        }
+        self.dmabuf_cache.release_for_device_destroy(&self.gl);
+        drop(prev_current);
+        for tok in tokens {
+            self.session.release_token(tok);
+        }
+        let evicted = self.session.take_evicted_buffers();
+        self.pending_evicted_dmabuf_ids.extend(evicted);
     }
 
     fn apply_slew(&mut self, slew: f64) {
@@ -1468,9 +1945,7 @@ impl VulkanBackend {
         self.last_audio_seek = None;
         self.last_slew = 1.0;
         self.awaiting_resume_frame = false;
-        self.cached_buffer_ids.clear();
-        self.dmabuf_cache.release_for_device_destroy(&self.gl);
-        self.release_displayed();
+        self.teardown_leases_and_gl();
         finalize_ended_session(
             &mut self.ended,
             &mut self.trimmed,
@@ -1481,23 +1956,27 @@ impl VulkanBackend {
         self.sync_vram_accounting(0);
     }
 
-    /// Drains non-blocking audio companion events without pulling a new video frame.
+    /// Drains non-blocking audio companion events, signaled GL fences, and worker evictions
+    /// without pulling a new video frame.
     pub(crate) fn drain_events(&mut self) {
         if self.ended {
             return;
         }
         self.poll_audio_sync(Instant::now());
+        self.drain_retiring_gl();
+        self.sync_live_vram_and_evictions();
     }
 
-    /// Polls the decode worker for a new DMA-BUF frame and imports it into [`DmaBufTextureCache`].
-    ///
-    /// Returns `true` when a new frame was imported and `VideoStream::serial` should advance.
-    pub(crate) fn poll_or_redraw(&mut self, force: bool) -> bool {
+    /// Polls the decode worker for a new DMA-BUF frame without touching OpenGL or
+    /// `DmaBufTextureCache`. Returns `true` when a newer frame arrived.
+    pub(crate) fn poll_worker_only(&mut self, force: bool) -> bool {
         if self.ended || self.fallback_reason.is_some() {
             return false;
         }
         let now = Instant::now();
         self.poll_audio_sync(now);
+        self.drain_retiring_gl();
+        self.sync_live_vram_and_evictions();
 
         let needs_restore = self.trimmed && (force || !self.paused);
         if needs_restore && !self.ensure_resumed() {
@@ -1507,7 +1986,7 @@ impl VulkanBackend {
             return false;
         }
 
-        let restore_wait = force && self.dmabuf_cache.current().is_none() && self.first_frame_decoded;
+        let restore_wait = force && self.current.is_none() && self.first_frame_decoded;
         let outcome = if restore_wait {
             self.session.wait_frame(true, TIER3_RESTORE_WAIT)
         } else {
@@ -1524,44 +2003,117 @@ impl VulkanBackend {
                 false
             }
             VulkanPollOutcome::Frame(frame) => {
-                let import = self.dmabuf_cache.import(&self.gl, &frame.desc);
-                match import {
-                    Ok(_) => {
-                        if frame.desc.buffer_id != 0
-                            && !self.cached_buffer_ids.contains(&frame.desc.buffer_id)
-                        {
-                            self.cached_buffer_ids.push(frame.desc.buffer_id);
-                        }
-                        // Release previous slot ONLY after the new texture is safely imported.
-                        self.release_displayed();
-                        self.displayed =
-                            Some(DisplayedLease { token: frame.token, _owned_fds: frame.owned_fds });
-                        if frame.native_size.0 > 0 && frame.native_size.1 > 0 {
-                            self.native_size = Some(frame.native_size);
-                        }
-                        if frame.frame_rate.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
-                            self.frame_rate = frame.frame_rate;
-                        }
-                        if frame.pts_secs.is_finite() && frame.pts_secs >= 0.0 {
-                            self.current_pts_secs = frame.pts_secs;
-                        }
-                        self.first_frame_decoded = true;
-                        self.awaiting_resume_frame = false;
-                        let vram = self.session.vram_bytes();
-                        self.sync_vram_accounting(vram);
-                        self.sync_audio_companion();
-                        true
+                let next = CurrentFrame {
+                    desc: frame.desc,
+                    owned_fds: frame.owned_fds,
+                    token: frame.token,
+                    native_size: frame.native_size,
+                    gl_imported: false,
+                    gl_fence: None,
+                };
+                if let Some(prev) = self.current.replace(next) {
+                    self.retire_current(prev);
+                }
+                if frame.native_size.0 > 0 && frame.native_size.1 > 0 {
+                    self.native_size = Some(frame.native_size);
+                }
+                if frame.frame_rate.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
+                    self.frame_rate = frame.frame_rate;
+                }
+                if frame.pts_secs.is_finite() && frame.pts_secs >= 0.0 {
+                    self.current_pts_secs = frame.pts_secs;
+                }
+                self.first_frame_decoded = true;
+                self.awaiting_resume_frame = false;
+                self.sync_live_vram_and_evictions();
+                self.sync_audio_companion();
+                true
+            }
+        }
+    }
+
+    /// Polls the decode worker for a new DMA-BUF frame and imports it into [`DmaBufTextureCache`].
+    ///
+    /// Returns `true` when a new frame arrived and `VideoStream::serial` should advance.
+    pub(crate) fn poll_or_redraw(&mut self, force: bool) -> bool {
+        let advanced = self.poll_worker_only(force);
+        if self.ended || self.fallback_reason.is_some() {
+            return false;
+        }
+        let needs_import = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| !cur.gl_imported || self.dmabuf_cache.current().is_none());
+        if needs_import {
+            let desc = self.current.as_ref().expect("checked above").desc;
+            match self.dmabuf_cache.import(&self.gl, &desc) {
+                Ok(_) => {
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.gl_imported = true;
                     }
-                    Err(error) => {
-                        if frame.token != 0 {
-                            self.session.release_token(frame.token);
-                        }
-                        self.fallback_reason = Some(format!("EGL DMA-BUF import failed: {error}"));
-                        false
+                }
+                Err(error) => {
+                    if let Some(failed) = self.current.take() {
+                        self.retire_current(failed);
                     }
+                    self.fallback_reason = Some(format!("EGL DMA-BUF import failed: {error}"));
+                    return false;
                 }
             }
         }
+        advanced
+    }
+
+    /// Pins and returns a duplicated [`DirectDmaBuf`] handle for the current decoded frame
+    /// without importing into OpenGL's `DmaBufTextureCache`.
+    pub(crate) fn acquire_current_direct(&mut self) -> Option<DirectDmaBuf> {
+        if self.ended || self.trimmed || self.fallback_reason.is_some() {
+            return None;
+        }
+        let cur = self.current.as_ref()?;
+        let (desc, fds) = match clone_dmabuf_fds(cur.desc, &cur.owned_fds) {
+            Ok(cloned) => cloned,
+            Err(err) => {
+                log::warn!("dup direct DMA-BUF fd failed: {err}");
+                return None;
+            }
+        };
+        let token = cur.token;
+        let native_size = cur.native_size;
+        self.direct_holds.pin(token);
+        Some(DirectDmaBuf { desc, fds, token, native_size })
+    }
+
+    /// Decrements the Wayland direct-presentation refcount for `token`, releasing it back
+    /// to the worker's `OutputRing` once no direct hold, current frame, or GL fence needs it.
+    pub(crate) fn release_direct_token(&mut self, token: u64) {
+        self.drain_retiring_gl();
+        self.sync_live_vram_and_evictions();
+        if self.direct_holds.release(token) {
+            self.release_token_if_unpinned(token);
+        }
+    }
+
+    /// Prepares the stream for switching from direct Wayland DMA-BUF presentation back to
+    /// OpenGL rendering without touching GL until the subsequent `draw()` runs.
+    pub(crate) fn flush_direct_to_gl(&mut self) {
+        self.drain_retiring_gl();
+        self.sync_live_vram_and_evictions();
+    }
+
+    /// Records a non-blocking `GLsync` fence on the current frame after an OpenGL draw
+    /// sampled its imported DMA-BUF texture, and drains any already-signaled retiring fences.
+    pub(crate) fn mark_gl_drawn(&mut self) {
+        if let Some(cur) = self.current.as_mut()
+            && cur.gl_imported
+        {
+            if let Some(old_fence) = cur.gl_fence.take() {
+                self.gl.delete_sync(old_fence);
+            }
+            cur.gl_fence = self.gl.fence_sync();
+            self.gl_sampled_since_fence.set(false);
+        }
+        self.drain_retiring_gl();
     }
 
     /// Takes any pending fallback reason requesting seamless swap to zero-CUDA `MpvBackend`.
@@ -1574,15 +2126,24 @@ impl VulkanBackend {
     }
 
     pub(crate) fn has_frame(&self) -> bool {
-        self.dmabuf_cache.current().is_some()
+        self.current.is_some() || self.dmabuf_cache.current().is_some()
+    }
+
+    /// Read-only check whether an imported `GL_TEXTURE_2D` is resident in `dmabuf_cache`,
+    /// without marking `gl_sampled_since_fence` as sampled.
+    pub(crate) fn has_gl_texture(&self) -> bool {
+        probe_gl_texture(self.dmabuf_cache.current())
     }
 
     pub(crate) fn texture(&self) -> Option<&Texture> {
-        self.dmabuf_cache.current()
+        borrow_gl_texture(self.dmabuf_cache.current(), &self.gl_sampled_since_fence)
     }
 
     pub(crate) fn size(&self) -> Option<(u32, u32)> {
-        self.dmabuf_cache.current().map(|t| (t.width, t.height))
+        self.dmabuf_cache
+            .current()
+            .map(|t| (t.width, t.height))
+            .or_else(|| self.current.as_ref().map(|c| (c.desc.width, c.desc.height)))
     }
 
     pub(crate) fn native_size(&self) -> Option<(u32, u32)> {
@@ -1625,15 +2186,10 @@ impl VulkanBackend {
         if paused {
             // Reclaim non-active EGLImage cache slots immediately on Tier-1 pause (even when
             // `pause_vram = false`) while keeping the displayed frozen texture resident.
-            let active = self.dmabuf_cache.active_buffer_id();
-            self.cached_buffer_ids.retain(|&id| {
-                if Some(id) == active {
-                    true
-                } else {
-                    self.dmabuf_cache.evict(id);
-                    false
-                }
-            });
+            if !self.dmabuf_cache.is_empty() {
+                let active = self.dmabuf_cache.active_buffer_id();
+                self.dmabuf_cache.evict_all_except(active);
+            }
         } else if self.trimmed {
             self.session.set_paused(false);
             let _ = self.ensure_resumed();
@@ -1642,6 +2198,8 @@ impl VulkanBackend {
         if !self.trimmed {
             self.session.set_paused(paused);
         }
+        self.drain_retiring_gl();
+        self.sync_live_vram_and_evictions();
         self.sync_audio_companion();
     }
 
@@ -1671,35 +2229,34 @@ impl VulkanBackend {
     /// Tier-3 pause VRAM eviction: destroys imported DMA-BUF GL textures (`glFinish`),
     /// drops the audio companion, tears down `VkVideoSessionKHR` + DPB + output ring,
     /// and destroys the shared `VkDevice` + `VkInstance` if zero active streams remain.
+    ///
+    /// Refuses to tear down while any Wayland output still holds a live direct DMA-BUF
+    /// `wl_buffer` lease (`!self.direct_holds.is_empty()`).
     pub(crate) fn trim_paused(&mut self) -> bool {
-        if self.ended || !self.paused || self.trimmed {
+        if !can_trim_paused(self.ended, self.paused, self.trimmed, !self.direct_holds.is_empty()) {
             return false;
         }
         self.audio_companion = None;
         self.last_audio_seek = None;
         self.last_slew = 1.0;
         self.awaiting_resume_frame = false;
-        self.cached_buffer_ids.clear();
 
-        let had_gl = !self.dmabuf_cache.is_empty();
-        // Mandatory teardown order: destroy GL textures & EGLImages + glFinish BEFORE
-        // releasing Vulkan backing memory / joining worker / destroying VkDevice & VkInstance.
-        self.dmabuf_cache.release_for_device_destroy(&self.gl);
-        self.release_displayed();
+        let had_frame = self.current.is_some() || !self.dmabuf_cache.is_empty();
+        // Mandatory teardown order: delete GLsyncs + destroy GL textures & EGLImages + glFinish
+        // BEFORE releasing output tokens, joining worker, or destroying VkDevice & VkInstance.
+        self.teardown_leases_and_gl();
         self.session.teardown_for_pause();
         self.sync_vram_accounting(0);
         self.trimmed = true;
         let dropped_runtime = self.pool.borrow_mut().release_session();
-        had_gl || dropped_runtime || self.first_frame_decoded
+        had_frame || dropped_runtime || self.first_frame_decoded
     }
 }
 
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
         self.audio_companion = None;
-        self.cached_buffer_ids.clear();
-        self.dmabuf_cache.release_for_device_destroy(&self.gl);
-        self.release_displayed();
+        self.teardown_leases_and_gl();
         if !self.trimmed {
             self.session.teardown_for_pause();
             self.trimmed = true;
@@ -2054,6 +2611,7 @@ mod tests {
                 max_width_dirty: false,
                 force_redraw: false,
                 released_tokens: Vec::new(),
+                evicted_buffers: Vec::new(),
                 latest: None,
                 terminal: None,
             }),
@@ -2159,5 +2717,198 @@ mod tests {
         finalize_ended_session(&mut ended, &mut trimmed, &mut fallback_reason, &mut *session, &pool);
         assert_eq!(teardowns.load(Ordering::Acquire), 1);
         assert_eq!(dropped.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn direct_hold_refcounts_and_gl_retire_gate_release_token_once() {
+        let mut holds = DirectHoldTracker::default();
+        let mut current: Option<u64> = Some(10);
+        let mut retiring_gl: Vec<u64> = Vec::new();
+        let mut released: Vec<u64> = Vec::new();
+
+        // Two outputs borrow token 10 via direct DMA-BUF presentation.
+        holds.pin(10);
+        holds.pin(10);
+        assert!(token_is_pinned(10, current, &holds, retiring_gl.iter().copied()));
+
+        // Frame 11 supersedes Frame 10, while GL also still has an unsignaled draw on 10.
+        current = Some(11);
+        retiring_gl.push(10);
+        assert!(token_is_pinned(10, current, &holds, retiring_gl.iter().copied()));
+
+        // Output A releases 10 -> count 2 -> 1 (still pinned by Output B + GL).
+        assert!(!holds.release(10));
+        assert!(token_is_pinned(10, current, &holds, retiring_gl.iter().copied()));
+
+        // Output B releases 10 -> count 1 -> 0, but GL fence still pending!
+        assert!(holds.release(10));
+        assert!(token_is_pinned(10, current, &holds, retiring_gl.iter().copied()));
+
+        // Duplicate stale release of 10 is a strict no-op.
+        assert!(!holds.release(10));
+
+        // GL fence signals -> 10 is now completely unpinned and releases exactly once.
+        retiring_gl.retain(|&t| t != 10);
+        if !token_is_pinned(10, current, &holds, retiring_gl.iter().copied()) {
+            released.push(10);
+        }
+        assert_eq!(released, vec![10]);
+
+        // Direct hold released while token 11 is STILL current must NOT release 11 yet.
+        holds.pin(11);
+        assert!(holds.release(11));
+        assert!(token_is_pinned(11, current, &holds, retiring_gl.iter().copied()));
+        // Replacing current with Frame 12 now makes 11 unpinned -> releases immediately.
+        current = Some(12);
+        if !token_is_pinned(11, current, &holds, retiring_gl.iter().copied()) {
+            released.push(11);
+        }
+        assert_eq!(released, vec![10, 11]);
+    }
+
+    #[test]
+    fn worker_evicted_buffers_deduplicate_and_latest_take_wakes_worker() {
+        let shared = Arc::new(WorkerShared {
+            vram_bytes: AtomicU64::new(0),
+            fresh: AtomicBool::new(false),
+            state: Mutex::new(WorkerState {
+                stop: false,
+                paused: false,
+                rate: 1.0,
+                slew: 1.0,
+                max_width: 0,
+                max_width_dirty: false,
+                force_redraw: false,
+                released_tokens: Vec::new(),
+                evicted_buffers: Vec::new(),
+                latest: Some(VulkanFrame {
+                    desc: DmaBufDesc::single_plane(
+                        99,
+                        320,
+                        180,
+                        DRM_FORMAT_XRGB8888,
+                        DRM_FORMAT_MOD_LINEAR,
+                        -1,
+                        0,
+                        320 * 4,
+                    ),
+                    owned_fds: Vec::new(),
+                    token: 5,
+                    pts_secs: 1.0,
+                    native_size: (320, 180),
+                    frame_rate: Some(60.0),
+                }),
+                terminal: None,
+            }),
+            cv: Condvar::new(),
+            waker: None,
+        });
+
+        shared.push_evicted_buffers(vec![0, 11, 12, 11, 0, 13]);
+        let drained = std::mem::take(&mut shared.state.lock().unwrap().evicted_buffers);
+        assert_eq!(drained, vec![11, 12, 13]);
+
+        // Taking `latest` via `wait_worker_frame` wakes a worker sleeping while `st.latest.is_some()`.
+        let waiter = Arc::clone(&shared);
+        let t = thread::spawn(move || {
+            let st = waiter.state.lock().unwrap();
+            let start = Instant::now();
+            let (st_after, _) =
+                waiter.cv.wait_timeout_while(st, Duration::from_millis(500), |s| s.latest.is_some()).unwrap();
+            assert!(st_after.latest.is_none());
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert!(matches!(wait_worker_frame(&shared, false, Duration::ZERO), VulkanPollOutcome::Frame(_)));
+        let waited = t.join().unwrap();
+        assert!(waited < Duration::from_millis(250), "worker did not wake promptly: {waited:?}");
+    }
+
+    #[test]
+    fn clone_dmabuf_fds_remaps_planes_and_preserves_geometry() {
+        // SAFETY: plain `eventfd(2)` syscall creating an unowned descriptor.
+        let raw_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(raw_fd >= 0);
+        // SAFETY: fresh fd returned by `eventfd`.
+        let owned: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(raw_fd) };
+        let orig_fd = owned.as_raw_fd();
+        let src_desc = DmaBufDesc::single_plane(
+            77,
+            1920,
+            1080,
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_MOD_LINEAR,
+            orig_fd,
+            0,
+            1920 * 4,
+        );
+        let (cloned_desc, cloned_fds) = clone_dmabuf_fds(src_desc, &[owned]).expect("dup fd");
+        assert_eq!(cloned_fds.len(), 1);
+        assert_ne!(cloned_fds[0].as_raw_fd(), orig_fd);
+        assert_eq!(cloned_desc.planes[0].fd, cloned_fds[0].as_raw_fd());
+        assert_eq!(cloned_desc.buffer_id, 77);
+        assert_eq!((cloned_desc.width, cloned_desc.height), (1920, 1080));
+        assert_eq!(cloned_desc.fourcc, DRM_FORMAT_XRGB8888);
+    }
+
+    #[test]
+    fn evicted_dmabuf_id_queue_deduplicates_bounds_to_cap_and_drains() {
+        let mut queue = EvictedIdQueue::default();
+        assert!(queue.take().is_empty());
+
+        // Ignores 0 and duplicates.
+        queue.extend([0, 5, 6, 5, 0, 7]);
+        assert_eq!(queue.take(), vec![5, 6, 7]);
+        assert!(queue.take().is_empty());
+
+        // Pushing more than MAX_PENDING_EVICTED_IDS retains the newest 64 unique IDs.
+        for id in 1..=(MAX_PENDING_EVICTED_IDS as u64 + 10) {
+            queue.push(id);
+        }
+        // Re-pushing an already queued ID is a no-op and does not evict anything.
+        queue.push(MAX_PENDING_EVICTED_IDS as u64 + 5);
+        let drained = queue.take();
+        assert_eq!(drained.len(), MAX_PENDING_EVICTED_IDS);
+        assert_eq!(drained.first().copied(), Some(11));
+        assert_eq!(drained.last().copied(), Some(MAX_PENDING_EVICTED_IDS as u64 + 10));
+        assert!(queue.take().is_empty());
+    }
+
+    #[test]
+    fn trim_paused_guard_blocks_teardown_while_direct_holds_are_live() {
+        let mut holds = DirectHoldTracker::default();
+        assert!(holds.is_empty());
+        assert!(can_trim_paused(false, true, false, !holds.is_empty()));
+        assert!(!can_trim_paused(false, false, false, !holds.is_empty()));
+        assert!(!can_trim_paused(true, true, false, !holds.is_empty()));
+        assert!(!can_trim_paused(false, true, true, !holds.is_empty()));
+
+        // Live direct Wayland DMA-BUF hold on another monitor MUST block Tier-3 trim.
+        holds.pin(42);
+        assert!(!holds.is_empty());
+        assert!(!can_trim_paused(false, true, false, !holds.is_empty()));
+
+        // Once the direct hold is released, Tier-3 trim is permitted again.
+        assert!(holds.release(42));
+        assert!(holds.is_empty());
+        assert!(can_trim_paused(false, true, false, !holds.is_empty()));
+    }
+
+    #[test]
+    fn has_gl_texture_read_only_probe_does_not_flip_gl_sampled_flag() {
+        let sampled = Cell::new(false);
+        let dummy_tex = 123u32;
+
+        // Read-only `probe_gl_texture` (used by `VulkanBackend::has_gl_texture`) never flips `sampled`.
+        assert!(!probe_gl_texture::<u32>(None));
+        assert!(!sampled.get());
+        assert!(probe_gl_texture(Some(&dummy_tex)));
+        assert!(!sampled.get());
+
+        // Borrowing `None` leaves `sampled` false, while borrowing `Some` marks it sampled.
+        assert!(borrow_gl_texture::<u32>(None, &sampled).is_none());
+        assert!(!sampled.get());
+        assert_eq!(borrow_gl_texture(Some(&dummy_tex), &sampled), Some(&dummy_tex));
+        assert!(sampled.get());
     }
 }

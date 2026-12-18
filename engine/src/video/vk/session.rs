@@ -15,6 +15,10 @@ use super::device::VkContext;
 
 /// Default initial bitstream staging buffer size (256 KiB; grows on demand, freed on idle).
 const INITIAL_BITSTREAM_BYTES: u64 = 256 * 1024;
+/// Allocation granularity for bitstream staging buffer growth and shrinking (64 KiB).
+const BITSTREAM_ALLOC_GRANULARITY: u64 = 64 * 1024;
+/// Number of consecutive low-utilization frames before shrinking an oversized bitstream buffer.
+const BITSTREAM_SHRINK_FRAMES: u32 = 120;
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
 
 /// Round `v` up to a multiple of `align` (treats `align <= 1` as 1).
@@ -27,6 +31,149 @@ pub const fn align_up(v: u32, align: u32) -> u32 {
 #[inline]
 pub const fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1 { v } else { v.div_ceil(align) * align }
+}
+
+/// Compute target bitstream staging capacity for `needed` bytes: `1.25x` headroom,
+/// floored at `INITIAL_BITSTREAM_BYTES` (256 KiB) and aligned up to
+/// `max(BITSTREAM_ALLOC_GRANULARITY, size_align)`.
+pub const fn next_bitstream_capacity(needed: u64, size_align: u64) -> u64 {
+    let with_headroom = needed.saturating_add(needed / 4);
+    let floor = if with_headroom < INITIAL_BITSTREAM_BYTES { INITIAL_BITSTREAM_BYTES } else { with_headroom };
+    let align =
+        if size_align > BITSTREAM_ALLOC_GRANULARITY { size_align } else { BITSTREAM_ALLOC_GRANULARITY };
+    align_up_u64(floor, align)
+}
+
+/// Pure-CPU hysteresis tracker that shrinks an oversized bitstream staging buffer
+/// after `BITSTREAM_SHRINK_FRAMES` consecutive frames using `<= 25%` of current capacity.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BitstreamShrinkTracker {
+    low_frames: u32,
+    recent_peak: u64,
+}
+
+impl BitstreamShrinkTracker {
+    /// Reset low-usage tracking after a buffer growth, shrink, or idle trim.
+    pub fn reset(&mut self) {
+        self.low_frames = 0;
+        self.recent_peak = 0;
+    }
+
+    /// Observe one frame's aligned bitstream size against `cur_cap`.
+    ///
+    /// Returns `Some(new_cap)` once `cur_cap` has exceeded `4 * aligned_range` for
+    /// `BITSTREAM_SHRINK_FRAMES` consecutive frames and shrinking reduces allocation size.
+    pub fn observe(&mut self, aligned_range: u64, cur_cap: u64, size_align: u64) -> Option<u64> {
+        if cur_cap <= INITIAL_BITSTREAM_BYTES || aligned_range.saturating_mul(4) > cur_cap {
+            self.reset();
+            return None;
+        }
+        self.low_frames = self.low_frames.saturating_add(1);
+        self.recent_peak = self.recent_peak.max(aligned_range);
+        if self.low_frames >= BITSTREAM_SHRINK_FRAMES {
+            let target = next_bitstream_capacity(self.recent_peak, size_align);
+            self.reset();
+            if target < cur_cap {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+/// Pure-CPU resize decision for the bitstream `VkBuffer` based strictly on its logical
+/// `VkBufferCreateInfo::size` (`cur_buf_size`, never the driver-padded `VkDeviceMemory` size).
+///
+/// Returns `Some((new_buf_size, true))` when initial allocation or growth is required
+/// (`cur_buf_size < aligned_range`), `Some((new_buf_size, false))` for best-effort shrink,
+/// or `None` when the existing buffer should be reused unchanged.
+pub fn plan_bitstream_resize(
+    cur_buf_size: Option<u64>,
+    aligned_range: u64,
+    size_align: u64,
+    shrink: &mut BitstreamShrinkTracker,
+) -> Option<(u64, bool)> {
+    match cur_buf_size {
+        None => {
+            shrink.reset();
+            Some((next_bitstream_capacity(aligned_range, size_align), true))
+        }
+        Some(buf_size) if buf_size < aligned_range => {
+            shrink.reset();
+            Some((next_bitstream_capacity(aligned_range, size_align), true))
+        }
+        Some(buf_size) => shrink.observe(aligned_range, buf_size, size_align).map(|cap| (cap, false)),
+    }
+}
+
+/// Resolved memory requirement for one `VkVideoSessionKHR` memory bind index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMemReq {
+    /// `VkVideoSessionMemoryRequirementsKHR::memoryBindIndex`.
+    pub bind_index: u32,
+    /// Resolved Vulkan memory type index.
+    pub memory_type_index: u32,
+    /// Required byte size (`>= 1`).
+    pub size: u64,
+    /// Required byte alignment (`>= 1`).
+    pub alignment: u64,
+}
+
+/// One coalesced `VkDeviceMemory` slab covering all session bind indices sharing a memory type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMemSlabPlan {
+    /// Vulkan memory type index for this slab.
+    pub memory_type_index: u32,
+    /// Total slab allocation size in bytes.
+    pub total_size: u64,
+}
+
+/// Suballocated bind placement inside a [`SessionMemSlabPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMemBindPlan {
+    /// `VkVideoSessionMemoryRequirementsKHR::memoryBindIndex`.
+    pub bind_index: u32,
+    /// Index into the returned `Vec<SessionMemSlabPlan>`.
+    pub slab_index: usize,
+    /// Aligned byte offset inside the slab.
+    pub offset: u64,
+    /// Exact byte size bound for this index.
+    pub size: u64,
+}
+
+/// Group `VkVideoSessionKHR` memory requirements by `memory_type_index` into one
+/// `VkDeviceMemory` slab per memory type, packing larger alignments first to minimize
+/// inter-bind padding while honoring every bind index's byte alignment.
+pub fn plan_session_memory_suballoc(
+    reqs: &[SessionMemReq],
+) -> (Vec<SessionMemSlabPlan>, Vec<SessionMemBindPlan>) {
+    let mut slabs: Vec<SessionMemSlabPlan> = Vec::new();
+    let mut grouped: Vec<Vec<SessionMemReq>> = Vec::new();
+    for &req in reqs {
+        let slab_index =
+            if let Some(idx) = slabs.iter().position(|s| s.memory_type_index == req.memory_type_index) {
+                idx
+            } else {
+                slabs.push(SessionMemSlabPlan { memory_type_index: req.memory_type_index, total_size: 0 });
+                grouped.push(Vec::new());
+                slabs.len() - 1
+            };
+        grouped[slab_index].push(req);
+    }
+
+    let mut binds: Vec<SessionMemBindPlan> = Vec::with_capacity(reqs.len());
+    for (slab_index, group) in grouped.iter_mut().enumerate() {
+        group.sort_by_key(|a| std::cmp::Reverse(a.alignment.max(1)));
+        for req in group.iter() {
+            let size = req.size.max(1);
+            let align = req.alignment.max(1);
+            let offset = align_up_u64(slabs[slab_index].total_size, align);
+            slabs[slab_index].total_size = offset.saturating_add(size);
+            binds.push(SessionMemBindPlan { bind_index: req.bind_index, slab_index, offset, size });
+        }
+    }
+    binds.sort_by_key(|b| b.bind_index);
+    (slabs, binds)
 }
 
 /// Codec-specific profile parameters chained into `VkVideoProfileInfoKHR::p_next`.
@@ -1025,6 +1172,7 @@ struct ImageAlloc {
     image: vk::VkImage,
     mem: vk::VkDeviceMemory,
     mem_size: vk::VkDeviceSize,
+    in_vram: bool,
     video_view: vk::VkImageView,
 }
 
@@ -1041,9 +1189,10 @@ impl ImageAlloc {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.mem_size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
         self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -1088,7 +1237,9 @@ impl AuxSurface {
 struct BitstreamBuf {
     buffer: vk::VkBuffer,
     mem: vk::VkDeviceMemory,
-    size: u64,
+    buf_size: u64,
+    mem_size: u64,
+    in_vram: bool,
     mapped: *mut u8,
     host_coherent: bool,
 }
@@ -1110,9 +1261,11 @@ impl BitstreamBuf {
                 self.buffer = vk::VkBuffer::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
-        self.size = 0;
+        self.buf_size = 0;
+        self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -1130,27 +1283,30 @@ impl FallbackCopyImage {
 }
 
 enum DpbStorage {
-    Separate(Vec<ImageAlloc>),
+    Separate(Vec<Option<ImageAlloc>>),
     Layered(ImageAlloc),
 }
 
-/// Live Vulkan Video decode session managing DPB surfaces, lazy auxiliary decode targets,
-/// bitstream upload buffer, command buffer, and Sync2 / QFOT state.
+/// Live Vulkan Video decode session managing lazy per-slot DPB surfaces, lazy auxiliary
+/// decode targets, bitstream upload buffer, command buffer, and Sync2 / QFOT state.
 pub struct VideoSession {
     ctx: Arc<VkContext>,
     caps: SessionCaps,
     backed_extent: vk::VkExtent2D,
     dpb_slot_count: u32,
+    dpb_video_usage: vk::VkFlags,
+    dpb_compute_usage: vk::VkFlags,
     session: vk::VkVideoSessionKHR,
-    session_mems: Vec<(vk::VkDeviceMemory, vk::VkDeviceSize)>,
+    session_mems: Vec<(vk::VkDeviceMemory, vk::VkDeviceSize, bool)>,
     dummy_params: vk::VkVideoSessionParametersKHR,
     dpb: DpbStorage,
-    dpb_planes: Vec<PlaneViews>,
+    dpb_planes: Vec<Option<PlaneViews>>,
     dpb_states: Vec<SurfaceSyncState>,
     dpb_coded_extents: Vec<vk::VkExtent2D>,
     dpb_used_mask: u64,
     aux_dsts: Vec<AuxSurface>,
     bitstream: Option<BitstreamBuf>,
+    bitstream_shrink: BitstreamShrinkTracker,
     fallback_copy: Option<FallbackCopyImage>,
     cmd_pool: vk::VkCommandPool,
     cmd_buf: vk::VkCommandBuffer,
@@ -1227,11 +1383,26 @@ impl VideoSession {
             vk::vk_ok(r).map_err(|e| format!("vkCreateVideoSessionKHR: {}", vk::vk_result_name(e)))
         })?;
 
+        let dpb_video_usage = if caps.use_distinct {
+            vk::VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+        } else {
+            vk::VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | vk::VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
+        };
+        let dpb_compute_usage = if caps.use_distinct {
+            0
+        } else if caps.dpb_supports_sampled {
+            vk::VK_IMAGE_USAGE_SAMPLED_BIT
+        } else {
+            vk::VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        };
+
         let mut this = Self {
             ctx: Arc::clone(&ctx),
             caps,
             backed_extent,
             dpb_slot_count: dpb_slots,
+            dpb_video_usage,
+            dpb_compute_usage,
             session,
             session_mems: Vec::new(),
             dummy_params: vk::VkVideoSessionParametersKHR::NULL,
@@ -1242,6 +1413,7 @@ impl VideoSession {
             dpb_used_mask: 0,
             aux_dsts: Vec::new(),
             bitstream: None,
+            bitstream_shrink: BitstreamShrinkTracker::default(),
             fallback_copy: None,
             cmd_pool: vk::VkCommandPool::NULL,
             cmd_buf: vk::VkCommandBuffer::NULL,
@@ -1263,7 +1435,7 @@ impl VideoSession {
             }
             reqs.truncate(req_count as usize);
 
-            let mut binds = Vec::with_capacity(reqs.len());
+            let mut resolved_reqs = Vec::with_capacity(reqs.len());
             for req in &reqs {
                 let size = req.memory_requirements.size.max(1);
                 let mem_type = ctx
@@ -1278,22 +1450,37 @@ impl VideoSession {
                             req.memory_bind_index, req.memory_requirements.memory_type_bits
                         )
                     })?;
-                let alloc_info = vk::VkMemoryAllocateInfo {
-                    allocation_size: size,
+                resolved_reqs.push(SessionMemReq {
+                    bind_index: req.memory_bind_index,
                     memory_type_index: mem_type,
+                    size,
+                    alignment: req.memory_requirements.alignment.max(1),
+                });
+            }
+
+            let (slab_plans, bind_plans) = plan_session_memory_suballoc(&resolved_reqs);
+            this.session_mems.reserve(slab_plans.len());
+            for slab in &slab_plans {
+                let in_vram = ctx.is_memory_device_local(slab.memory_type_index);
+                let alloc_info = vk::VkMemoryAllocateInfo {
+                    allocation_size: slab.total_size,
+                    memory_type_index: slab.memory_type_index,
                     ..Default::default()
                 };
                 let mem = ctx.alloc_memory(&alloc_info)?;
-                this.session_mems.push((mem, size));
-                binds.push(vk::VkBindVideoSessionMemoryInfoKHR {
-                    memory_bind_index: req.memory_bind_index,
-                    memory: mem,
-                    memory_offset: 0,
-                    memory_size: size,
-                    ..Default::default()
-                });
+                this.session_mems.push((mem, slab.total_size, in_vram));
             }
-            // SAFETY: `binds` references live allocations bound at offset 0.
+            let binds: Vec<vk::VkBindVideoSessionMemoryInfoKHR> = bind_plans
+                .iter()
+                .map(|b| vk::VkBindVideoSessionMemoryInfoKHR {
+                    memory_bind_index: b.bind_index,
+                    memory: this.session_mems[b.slab_index].0,
+                    memory_offset: b.offset,
+                    memory_size: b.size,
+                    ..Default::default()
+                })
+                .collect();
+            // SAFETY: `binds` references live slab allocations at aligned non-overlapping offsets.
             let r = unsafe { bind_mem(ctx.device, session, binds.len() as u32, binds.as_ptr()) };
             vk::vk_ok(r).map_err(|e| format!("vkBindVideoSessionMemoryKHR: {}", vk::vk_result_name(e)))?;
         }
@@ -1329,19 +1516,6 @@ impl VideoSession {
         };
         vk::vk_ok(r).map_err(|e| format!("vkCreateFence (decode): {}", vk::vk_result_name(e)))?;
 
-        let dpb_video_usage = if caps.use_distinct {
-            vk::VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
-        } else {
-            vk::VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | vk::VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
-        };
-        let dpb_compute_usage = if caps.use_distinct {
-            0
-        } else if caps.dpb_supports_sampled {
-            vk::VK_IMAGE_USAGE_SAMPLED_BIT
-        } else {
-            vk::VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-        };
-
         if caps.use_layered_dpb {
             let alloc = create_video_image(
                 &ctx,
@@ -1356,28 +1530,15 @@ impl VideoSession {
             this.dpb = DpbStorage::Layered(alloc);
             if !caps.use_distinct && caps.dpb_supports_sampled {
                 for layer in 0..dpb_slots {
-                    this.dpb_planes.push(create_plane_views(&ctx, img, caps.dpb_format, layer)?);
+                    this.dpb_planes.push(Some(create_plane_views(&ctx, img, caps.dpb_format, layer)?));
                 }
             }
         } else {
-            this.dpb = DpbStorage::Separate(Vec::with_capacity(dpb_slots as usize));
-            for _ in 0..dpb_slots {
-                let alloc = create_video_image(
-                    &ctx,
-                    &caps.effective_profile,
-                    caps.dpb_format,
-                    backed_extent,
-                    1,
-                    dpb_video_usage,
-                    dpb_compute_usage,
-                )?;
-                let img = alloc.image;
-                if let DpbStorage::Separate(imgs) = &mut this.dpb {
-                    imgs.push(alloc);
-                }
-                if !caps.use_distinct && caps.dpb_supports_sampled {
-                    this.dpb_planes.push(create_plane_views(&ctx, img, caps.dpb_format, 0)?);
-                }
+            // Separate DPB slots are allocated lazily on first decode targeting each slot,
+            // so streams with small actual DPB depth never pay VRAM for unused upper slots.
+            this.dpb = DpbStorage::Separate((0..dpb_slots).map(|_| None).collect());
+            if !caps.use_distinct && caps.dpb_supports_sampled {
+                this.dpb_planes = vec![None; dpb_slots as usize];
             }
         }
 
@@ -1427,18 +1588,26 @@ impl VideoSession {
         self.dpb_slot_count
     }
 
-    /// Total `VkDeviceMemory` bytes currently allocated by this session
-    /// (video session bindings, DPB images, auxiliary decode targets, bitstream
-    /// staging buffer, and any non-sampleable fallback copy image).
+    /// Total `DEVICE_LOCAL` `VkDeviceMemory` bytes currently allocated by this session
+    /// (video session bindings, allocated DPB images, auxiliary decode targets, bitstream
+    /// staging buffer if `DEVICE_LOCAL`, and any non-sampleable fallback copy image).
     pub fn vram_bytes(&self) -> u64 {
-        let session_bytes: u64 = self.session_mems.iter().map(|&(_, sz)| sz).sum();
+        let session_bytes: u64 =
+            self.session_mems.iter().filter(|&&(_, _, in_vram)| in_vram).map(|&(_, sz, _)| sz).sum();
         let dpb_bytes: u64 = match &self.dpb {
-            DpbStorage::Separate(v) => v.iter().map(|a| a.mem_size).sum(),
-            DpbStorage::Layered(a) => a.mem_size,
+            DpbStorage::Separate(v) => v.iter().flatten().filter(|a| a.in_vram).map(|a| a.mem_size).sum(),
+            DpbStorage::Layered(a) => {
+                if a.in_vram {
+                    a.mem_size
+                } else {
+                    0
+                }
+            }
         };
-        let aux_bytes: u64 = self.aux_dsts.iter().map(|a| a.alloc.mem_size).sum();
-        let bs_bytes: u64 = self.bitstream.as_ref().map_or(0, |b| b.size);
-        let fc_bytes: u64 = self.fallback_copy.as_ref().map_or(0, |f| f.alloc.mem_size);
+        let aux_bytes: u64 = self.aux_dsts.iter().filter(|a| a.alloc.in_vram).map(|a| a.alloc.mem_size).sum();
+        let bs_bytes: u64 = self.bitstream.as_ref().filter(|b| b.in_vram).map_or(0, |b| b.mem_size);
+        let fc_bytes: u64 =
+            self.fallback_copy.as_ref().filter(|f| f.alloc.in_vram).map_or(0, |f| f.alloc.mem_size);
         session_bytes
             .saturating_add(dpb_bytes)
             .saturating_add(aux_bytes)
@@ -1535,6 +1704,7 @@ impl VideoSession {
         if let Some(mut bs) = self.bitstream.take() {
             bs.destroy(&self.ctx);
         }
+        self.bitstream_shrink.reset();
         if let Some(mut fc) = self.fallback_copy.take() {
             fc.destroy(&self.ctx);
         }
@@ -1663,6 +1833,16 @@ impl VideoSession {
         let end_video = self.ctx.dev_fn.cmd_end_video_coding_khr.ok_or("missing vkCmdEndVideoCodingKHR")?;
 
         let (src_buffer, aligned_range) = self.upload_bitstream(submit.bitstream)?;
+        self.ensure_dpb_slot(submit.setup_slot)?;
+
+        // Pre-validate every reference slot before mutating `self.dpb_states` so an invalid
+        // or unallocated reference never leaves partial sync-state transitions behind.
+        for r in submit.refs {
+            if r.slot_index >= self.dpb_slot_count {
+                return Err(format!("ref slot {} >= dpb_slot_count {}", r.slot_index, self.dpb_slot_count));
+            }
+            let _ = self.dpb_image_and_layer(r.slot_index)?;
+        }
 
         let mut pre_barriers: Vec<vk::VkImageMemoryBarrier2> = Vec::with_capacity(submit.refs.len() + 2);
         let decode_qf = self.ctx.decode_qf;
@@ -1672,13 +1852,10 @@ impl VideoSession {
         let mut ref_resources: Vec<vk::VkVideoPictureResourceInfoKHR> = Vec::with_capacity(submit.refs.len());
 
         for r in submit.refs {
-            if r.slot_index >= self.dpb_slot_count {
-                return Err(format!("ref slot {} >= dpb_slot_count {}", r.slot_index, self.dpb_slot_count));
-            }
             if r.slot_index == submit.setup_slot {
                 setup_in_refs = true;
             }
-            let (img, layer) = self.dpb_image_and_layer(r.slot_index);
+            let (img, layer) = self.dpb_image_and_layer(r.slot_index)?;
             let is_write = r.slot_index == submit.setup_slot;
             if let Some(spec) = plan_decode_dpb_barrier(
                 &mut self.dpb_states[r.slot_index as usize],
@@ -1693,11 +1870,11 @@ impl VideoSession {
             } else {
                 self.dpb_coded_extents[r.slot_index as usize]
             };
-            ref_resources.push(self.dpb_picture_resource(r.slot_index, ext));
+            ref_resources.push(self.dpb_picture_resource(r.slot_index, ext)?);
         }
 
         if !setup_in_refs {
-            let (img, layer) = self.dpb_image_and_layer(submit.setup_slot);
+            let (img, layer) = self.dpb_image_and_layer(submit.setup_slot)?;
             if let Some(spec) = plan_decode_dpb_barrier(
                 &mut self.dpb_states[submit.setup_slot as usize],
                 true,
@@ -1708,7 +1885,7 @@ impl VideoSession {
             }
         }
 
-        let setup_res = self.dpb_picture_resource(submit.setup_slot, submit.coded_extent);
+        let setup_res = self.dpb_picture_resource(submit.setup_slot, submit.coded_extent)?;
         self.dpb_coded_extents[submit.setup_slot as usize] = submit.coded_extent;
 
         let dst_res = if let Some(aux_idx) = submit.aux_dst {
@@ -1854,9 +2031,14 @@ impl VideoSession {
                 if self.caps.use_distinct {
                     return Err(format!("cannot display DpbSlot({slot}) in DISTINCT mode (use AuxDst)"));
                 }
-                let (img, base_layer) = self.dpb_image_and_layer(slot);
+                let (img, base_layer) = self.dpb_image_and_layer(slot)?;
                 let sampled = self.caps.dpb_supports_sampled;
-                let views = if sampled { self.dpb_planes[slot as usize] } else { PlaneViews::default() };
+                let views = if sampled {
+                    self.dpb_planes[slot as usize]
+                        .ok_or_else(|| format!("DPB slot {slot} plane views not allocated"))?
+                } else {
+                    PlaneViews::default()
+                };
                 (img, base_layer, sampled, true, views, self.dpb_states[slot as usize])
             }
             DisplayTarget::AuxDst(aux_idx) => {
@@ -1954,10 +2136,45 @@ impl VideoSession {
         Ok(self.fallback_copy.as_ref().unwrap())
     }
 
-    fn dpb_image_and_layer(&self, slot: u32) -> (vk::VkImage, u32) {
+    fn ensure_dpb_slot(&mut self, slot: u32) -> Result<(), String> {
+        let idx = slot as usize;
+        if let DpbStorage::Separate(slots) = &mut self.dpb {
+            if idx >= slots.len() {
+                return Err(format!("dpb slot {slot} >= dpb_slot_count {}", self.dpb_slot_count));
+            }
+            if slots[idx].is_none() {
+                let mut alloc = create_video_image(
+                    &self.ctx,
+                    &self.caps.effective_profile,
+                    self.caps.dpb_format,
+                    self.backed_extent,
+                    1,
+                    self.dpb_video_usage,
+                    self.dpb_compute_usage,
+                )?;
+                if !self.caps.use_distinct && self.caps.dpb_supports_sampled {
+                    match create_plane_views(&self.ctx, alloc.image, self.caps.dpb_format, 0) {
+                        Ok(pv) => self.dpb_planes[idx] = Some(pv),
+                        Err(err) => {
+                            alloc.destroy(&self.ctx);
+                            return Err(err);
+                        }
+                    }
+                }
+                slots[idx] = Some(alloc);
+            }
+        }
+        Ok(())
+    }
+
+    fn dpb_image_and_layer(&self, slot: u32) -> Result<(vk::VkImage, u32), String> {
         match &self.dpb {
-            DpbStorage::Separate(v) => (v[slot as usize].image, 0),
-            DpbStorage::Layered(a) => (a.image, slot),
+            DpbStorage::Separate(v) => v
+                .get(slot as usize)
+                .and_then(|opt| opt.as_ref())
+                .map(|a| (a.image, 0))
+                .ok_or_else(|| format!("DPB slot {slot} is not allocated")),
+            DpbStorage::Layered(a) => Ok((a.image, slot)),
         }
     }
 
@@ -1965,35 +2182,48 @@ impl VideoSession {
         &self,
         slot: u32,
         coded_extent: vk::VkExtent2D,
-    ) -> vk::VkVideoPictureResourceInfoKHR {
+    ) -> Result<vk::VkVideoPictureResourceInfoKHR, String> {
         let (view, base_array_layer) = match &self.dpb {
-            DpbStorage::Separate(v) => (v[slot as usize].video_view, 0),
+            DpbStorage::Separate(v) => v
+                .get(slot as usize)
+                .and_then(|opt| opt.as_ref())
+                .map(|a| (a.video_view, 0))
+                .ok_or_else(|| format!("DPB slot {slot} is not allocated"))?,
             DpbStorage::Layered(a) => (a.video_view, slot),
         };
-        vk::VkVideoPictureResourceInfoKHR {
+        Ok(vk::VkVideoPictureResourceInfoKHR {
             coded_offset: vk::VkOffset2D { x: 0, y: 0 },
             coded_extent,
             base_array_layer,
             image_view_binding: view,
             ..Default::default()
-        }
+        })
     }
 
     fn upload_bitstream(&mut self, data: &[u8]) -> Result<(vk::VkBuffer, u64), String> {
         let aligned_range = align_up_u64(data.len() as u64, self.caps.min_bitstream_size_align);
-        let need_grow = self.bitstream.as_ref().is_none_or(|b| b.size < aligned_range);
-        if need_grow {
-            if let Some(mut old) = self.bitstream.take() {
+        let cur_buf_size = self.bitstream.as_ref().map(|b| b.buf_size);
+        if let Some((new_cap, required)) = plan_bitstream_resize(
+            cur_buf_size,
+            aligned_range,
+            self.caps.min_bitstream_size_align,
+            &mut self.bitstream_shrink,
+        ) {
+            if required {
+                if let Some(mut old) = self.bitstream.take() {
+                    old.destroy(&self.ctx);
+                }
+                self.bitstream =
+                    Some(create_bitstream_buffer(&self.ctx, &self.caps.effective_profile, new_cap)?);
+            } else if let Ok(shrunk) =
+                create_bitstream_buffer(&self.ctx, &self.caps.effective_profile, new_cap)
+                && let Some(mut old) = self.bitstream.replace(shrunk)
+            {
                 old.destroy(&self.ctx);
             }
-            let cap = align_up_u64(
-                aligned_range.next_power_of_two().max(INITIAL_BITSTREAM_BYTES),
-                self.caps.min_bitstream_size_align.max(4096),
-            );
-            self.bitstream = Some(create_bitstream_buffer(&self.ctx, &self.caps.effective_profile, cap)?);
         }
         let bs = self.bitstream.as_mut().unwrap();
-        // SAFETY: `bs.mapped` is persistently mapped for `bs.size >= aligned_range >= data.len()`.
+        // SAFETY: `bs.mapped` is persistently mapped for `bs.mem_size >= bs.buf_size >= aligned_range >= data.len()`.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), bs.mapped, data.len());
             let pad = (aligned_range as usize).saturating_sub(data.len());
@@ -2003,7 +2233,7 @@ impl VideoSession {
         }
         if !bs.host_coherent {
             let flush_size =
-                align_up_u64(aligned_range, self.ctx.limits.non_coherent_atom_size.max(1)).min(bs.size);
+                align_up_u64(aligned_range, self.ctx.limits.non_coherent_atom_size.max(1)).min(bs.mem_size);
             let range =
                 vk::VkMappedMemoryRange { memory: bs.mem, offset: 0, size: flush_size, ..Default::default() };
             // SAFETY: `bs.mem` is mapped and `[0, flush_size)` is atom-aligned (or whole size).
@@ -2074,13 +2304,13 @@ impl Drop for VideoSession {
             aux.destroy(&self.ctx);
         }
         self.aux_dsts.clear();
-        for pv in &mut self.dpb_planes {
+        for pv in self.dpb_planes.iter_mut().flatten() {
             pv.destroy(&self.ctx);
         }
         self.dpb_planes.clear();
         match &mut self.dpb {
             DpbStorage::Separate(v) => {
-                for a in v.iter_mut() {
+                for a in v.iter_mut().flatten() {
                     a.destroy(&self.ctx);
                 }
                 v.clear();
@@ -2104,8 +2334,8 @@ impl Drop for VideoSession {
                 destroy_sess(self.ctx.device, self.session, null());
             }
         }
-        for (mem, size) in self.session_mems.drain(..) {
-            self.ctx.free_memory(mem, size);
+        for (mem, size, in_vram) in self.session_mems.drain(..) {
+            self.ctx.free_memory_with_vram(mem, size, in_vram);
         }
     }
 }
@@ -2217,7 +2447,7 @@ fn create_video_image(
         vk::vk_ok(r).map_err(|e| format!("vkCreateImage (video): {}", vk::vk_result_name(e)))
     })?;
 
-    let (mem, mem_size) = match alloc_and_bind_image_memory(ctx, image) {
+    let (mem, mem_size, in_vram) = match alloc_and_bind_image_memory(ctx, image) {
         Ok(m) => m,
         Err(err) => {
             // SAFETY: `image` was just created and failed memory binding.
@@ -2250,11 +2480,11 @@ fn create_video_image(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on view error.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, mem_size);
+        ctx.free_memory_with_vram(mem, mem_size, in_vram);
         return Err(format!("vkCreateImageView (video): {}", vk::vk_result_name(e)));
     }
 
-    Ok(ImageAlloc { image, mem, mem_size, video_view })
+    Ok(ImageAlloc { image, mem, mem_size, in_vram, video_view })
 }
 
 fn create_plain_optimal_image(
@@ -2283,7 +2513,7 @@ fn create_plain_optimal_image(
     let r = unsafe { (ctx.dev_fn.create_image)(ctx.device, &raw const ci, null(), &raw mut image) };
     vk::vk_ok(r).map_err(|e| format!("vkCreateImage (staging): {}", vk::vk_result_name(e)))?;
 
-    let (mem, mem_size) = match alloc_and_bind_image_memory(ctx, image) {
+    let (mem, mem_size, in_vram) = match alloc_and_bind_image_memory(ctx, image) {
         Ok(m) => m,
         Err(err) => {
             // SAFETY: cleanup on error.
@@ -2292,13 +2522,13 @@ fn create_plain_optimal_image(
         }
     };
 
-    Ok(ImageAlloc { image, mem, mem_size, video_view: vk::VkImageView::NULL })
+    Ok(ImageAlloc { image, mem, mem_size, in_vram, video_view: vk::VkImageView::NULL })
 }
 
 fn alloc_and_bind_image_memory(
     ctx: &VkContext,
     image: vk::VkImage,
-) -> Result<(vk::VkDeviceMemory, vk::VkDeviceSize), String> {
+) -> Result<(vk::VkDeviceMemory, vk::VkDeviceSize, bool), String> {
     let req_info = vk::VkImageMemoryRequirementsInfo2 { image, ..Default::default() };
     let mut ded_req = vk::VkMemoryDedicatedRequirements::default();
     let mut req2 = vk::VkMemoryRequirements2 { p_next: (&raw mut ded_req).cast(), ..Default::default() };
@@ -2313,6 +2543,7 @@ fn alloc_and_bind_image_memory(
             vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         )
         .ok_or("no memory type for video decode image")?;
+    let in_vram = ctx.is_memory_device_local(mem_type);
 
     let use_dedicated =
         ded_req.prefers_dedicated_allocation != 0 || ded_req.requires_dedicated_allocation != 0;
@@ -2328,10 +2559,10 @@ fn alloc_and_bind_image_memory(
     // SAFETY: `image` and `mem` are live and unbound.
     let r = unsafe { (ctx.dev_fn.bind_image_memory)(ctx.device, image, mem, 0) };
     if let Err(e) = vk::vk_ok(r) {
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkBindImageMemory (video): {}", vk::vk_result_name(e)));
     }
-    Ok((mem, size))
+    Ok((mem, size, in_vram))
 }
 
 fn create_plane_views(
@@ -2422,16 +2653,18 @@ fn create_bitstream_buffer(
     // SAFETY: `buffer` is live.
     unsafe { (ctx.dev_fn.get_buffer_memory_requirements)(ctx.device, buffer, &raw mut req) };
 
-    let Some(mem_type) = ctx.find_memory_type(
+    let Some(mem_type) = ctx.find_memory_type_avoiding(
         req.memory_type_bits,
         vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     ) else {
         // SAFETY: destroy buffer on failure.
         unsafe { (ctx.dev_fn.destroy_buffer)(ctx.device, buffer, null()) };
         return Err("no HOST_VISIBLE memory type for bitstream buffer".to_owned());
     };
     let host_coherent = ctx.is_memory_host_coherent(mem_type);
+    let in_vram = ctx.is_memory_device_local(mem_type);
     let alloc_size = req.size.max(size);
     let ai = vk::VkMemoryAllocateInfo {
         allocation_size: alloc_size,
@@ -2451,7 +2684,7 @@ fn create_bitstream_buffer(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_buffer)(ctx.device, buffer, null()) };
-        ctx.free_memory(mem, alloc_size);
+        ctx.free_memory_with_vram(mem, alloc_size, in_vram);
         return Err(format!("vkBindBufferMemory (bitstream): {}", vk::vk_result_name(e)));
     }
 
@@ -2461,11 +2694,19 @@ fn create_bitstream_buffer(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_buffer)(ctx.device, buffer, null()) };
-        ctx.free_memory(mem, alloc_size);
+        ctx.free_memory_with_vram(mem, alloc_size, in_vram);
         return Err(format!("vkMapMemory (bitstream): {}", vk::vk_result_name(e)));
     }
 
-    Ok(BitstreamBuf { buffer, mem, size: alloc_size, mapped: mapped_void.cast(), host_coherent })
+    Ok(BitstreamBuf {
+        buffer,
+        mem,
+        buf_size: size,
+        mem_size: alloc_size,
+        in_vram,
+        mapped: mapped_void.cast(),
+        host_coherent,
+    })
 }
 
 #[cfg(test)]
@@ -2612,5 +2853,82 @@ mod tests {
         assert!((1u32 << (seq.frame_width_bits_minus_1 + 1)) > u32::from(seq.max_frame_width_minus_1));
         assert!((1u32 << (seq.frame_height_bits_minus_1 + 1)) > u32::from(seq.max_frame_height_minus_1));
         assert!(seq.pTimingInfo.is_null());
+    }
+
+    #[test]
+    fn session_memory_suballoc_coalesces_by_type_and_honors_alignment() {
+        let reqs = [
+            SessionMemReq { bind_index: 0, memory_type_index: 1, size: 4096, alignment: 256 },
+            SessionMemReq { bind_index: 1, memory_type_index: 2, size: 8192, alignment: 4096 },
+            SessionMemReq { bind_index: 2, memory_type_index: 1, size: 12000, alignment: 65536 },
+            SessionMemReq { bind_index: 3, memory_type_index: 1, size: 1024, alignment: 512 },
+            SessionMemReq { bind_index: 4, memory_type_index: 2, size: 2048, alignment: 4096 },
+        ];
+        let (slabs, binds) = plan_session_memory_suballoc(&reqs);
+        assert_eq!(slabs.len(), 2);
+        // Slab 0 packs descending alignment: bind 2 (align 65536, 12000 B) @ 0,
+        // bind 3 (align 512, 1024 B) @ 12288, bind 0 (align 256, 4096 B) @ 13312 -> 17408 B total.
+        assert_eq!(slabs[0], SessionMemSlabPlan { memory_type_index: 1, total_size: 12288 + 1024 + 4096 });
+        assert_eq!(slabs[1], SessionMemSlabPlan { memory_type_index: 2, total_size: 8192 + 2048 });
+
+        assert_eq!(binds.len(), 5);
+        assert_eq!(binds[0], SessionMemBindPlan { bind_index: 0, slab_index: 0, offset: 13312, size: 4096 });
+        assert_eq!(binds[1], SessionMemBindPlan { bind_index: 1, slab_index: 1, offset: 0, size: 8192 });
+        assert_eq!(binds[2], SessionMemBindPlan { bind_index: 2, slab_index: 0, offset: 0, size: 12000 });
+        assert_eq!(binds[3], SessionMemBindPlan { bind_index: 3, slab_index: 0, offset: 12288, size: 1024 });
+        assert_eq!(binds[4], SessionMemBindPlan { bind_index: 4, slab_index: 1, offset: 8192, size: 2048 });
+    }
+
+    #[test]
+    fn bitstream_resize_uses_logical_buf_size_not_padded_mem_size() {
+        let mut shrink = BitstreamShrinkTracker::default();
+        // Simulate an ICD padding VkDeviceMemory (`mem_size = 512 KiB`) above logical
+        // `VkBufferCreateInfo::size` (`buf_size = 256 KiB`).
+        let logical_buf_size = INITIAL_BITSTREAM_BYTES;
+        let _padded_mem_size = INITIAL_BITSTREAM_BYTES * 2;
+
+        // 1. A 300 KiB packet exceeds `buf_size` (even though <= `padded_mem_size`) and MUST grow,
+        // preventing VUID-VkVideoDecodeInfoKHR-srcBufferRange-07166.
+        assert_eq!(
+            plan_bitstream_resize(Some(logical_buf_size), 300 * 1024, 4096, &mut shrink),
+            Some((384 * 1024, true))
+        );
+
+        // 2. Sustained small packets against `logical_buf_size == INITIAL_BITSTREAM_BYTES` MUST NOT
+        // trigger an endless 120-frame shrink/reallocate loop despite `padded_mem_size > 256 KiB`.
+        for _ in 0..250 {
+            assert_eq!(plan_bitstream_resize(Some(logical_buf_size), 32 * 1024, 4096, &mut shrink), None);
+        }
+    }
+
+    #[test]
+    fn bitstream_capacity_grows_by_quarter_and_aligns_to_64k_or_driver_align() {
+        assert_eq!(next_bitstream_capacity(1024, 4096), 256 * 1024);
+        // 300 KiB * 1.25 = 375 KiB -> aligned up to 64 KiB = 384 KiB (not 512 KiB!).
+        assert_eq!(next_bitstream_capacity(300 * 1024, 4096), 384 * 1024);
+        // 1 MiB * 1.25 = 1280 KiB (aligned to 64 KiB, vs 2 MiB with power-of-two).
+        assert_eq!(next_bitstream_capacity(1024 * 1024, 4096), 1280 * 1024);
+        // Respects larger driver min_bitstream_size_align.
+        assert_eq!(next_bitstream_capacity(300 * 1024, 256 * 1024), 512 * 1024);
+    }
+
+    #[test]
+    fn bitstream_shrink_tracker_requires_120_low_frames_and_resets_on_spike() {
+        let mut tracker = BitstreamShrinkTracker::default();
+        let cap = 2 * 1024 * 1024;
+        for _ in 0..119 {
+            assert_eq!(tracker.observe(64 * 1024, cap, 4096), None);
+        }
+        // A single spike > 25% resets the counter.
+        assert_eq!(tracker.observe(600 * 1024, cap, 4096), None);
+        for _ in 0..119 {
+            assert_eq!(tracker.observe(128 * 1024, cap, 4096), None);
+        }
+        // 120th low frame shrinks back to 256 KiB floor (128 KiB * 1.25 = 160 KiB -> floor 256 KiB).
+        assert_eq!(tracker.observe(128 * 1024, cap, 4096), Some(256 * 1024));
+        // Already at floor -> never emits shrink.
+        for _ in 0..150 {
+            assert_eq!(tracker.observe(32 * 1024, 256 * 1024, 4096), None);
+        }
     }
 }

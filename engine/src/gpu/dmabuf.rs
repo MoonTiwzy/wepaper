@@ -27,8 +27,8 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Sentinel meaning no explicit DRM format modifier is specified (`0x00ff_ffff_ffff_ffff`).
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-/// Default cap on cached DMA-BUF textures per stream (fits 3-8 ring slots plus bursts).
-pub const MAX_CACHED_BUFFERS: usize = 12;
+/// Default cap on cached DMA-BUF textures per stream (fits 2-4 steady ring slots without pinning stale buffers).
+pub const MAX_CACHED_BUFFERS: usize = 4;
 
 /// `EGL_EXT_image_dma_buf_import` target enum.
 pub(super) const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
@@ -446,6 +446,33 @@ impl<T> CacheCore<T> {
         }
     }
 
+    fn evict_all_except(&mut self, keep: Option<u64>) -> usize {
+        let mut evicted = usize::from(self.uncached.take().is_some());
+        if self.active == ActiveSlot::Uncached {
+            self.active = ActiveSlot::None;
+        }
+        let before = self.entries.len();
+        match keep {
+            Some(keep_id) => {
+                self.entries.retain(|entry| entry.buffer_id == keep_id);
+                if let ActiveSlot::Cached(active_id) = self.active
+                    && active_id != keep_id
+                {
+                    self.active = ActiveSlot::None;
+                }
+            }
+            None => {
+                self.entries.clear();
+                self.active = ActiveSlot::None;
+            }
+        }
+        evicted += before - self.entries.len();
+        if self.entries.is_empty() {
+            self.key = None;
+        }
+        evicted
+    }
+
     fn len(&self) -> usize {
         self.entries.len() + usize::from(self.uncached.is_some())
     }
@@ -509,9 +536,16 @@ impl DmaBufTextureCache {
         self.core.active_buffer_id()
     }
 
-    /// Removes and drops the cached texture for `buffer_id`, returning `true` if it was present.
+    /// Removes and drops the cached texture for `buffer_id` (immediately running
+    /// `glDeleteTextures` + `eglDestroyImage`), returning `true` if it was present.
     pub fn evict(&mut self, buffer_id: u64) -> bool {
         self.core.evict(buffer_id)
+    }
+
+    /// Removes and drops every cached or one-shot texture except `keep` (if present),
+    /// returning the number of evicted textures.
+    pub fn evict_all_except(&mut self, keep: Option<u64>) -> usize {
+        self.core.evict_all_except(keep)
     }
 
     /// Number of currently imported DMA-BUF textures held by this cache.
@@ -863,5 +897,59 @@ mod tests {
         tiny.clear();
         assert!(tiny.is_empty());
         assert_eq!(drops.get(), 9);
+    }
+
+    #[test]
+    fn evict_all_except_preserves_selected_entry_and_drops_rest() {
+        assert_eq!(super::MAX_CACHED_BUFFERS, 4);
+        let drops = Rc::new(Cell::new(0));
+        let mut cache: CacheCore<MockTex> = CacheCore::new(super::MAX_CACHED_BUFFERS);
+        let import = |cache: &mut CacheCore<MockTex>, desc: &DmaBufDesc| {
+            let d = drops.clone();
+            cache
+                .import_with(desc, |desc| -> Result<MockTex, ()> {
+                    Ok(MockTex { id: desc.buffer_id, drops: d })
+                })
+                .unwrap();
+        };
+
+        import(&mut cache, &sample_desc(1));
+        import(&mut cache, &sample_desc(2));
+        import(&mut cache, &sample_desc(3));
+        import(&mut cache, &sample_desc(4));
+        // Add an uncached one-shot alongside the 4 cached slots.
+        import(&mut cache, &sample_desc(0));
+        assert_eq!(cache.len(), 5);
+        assert_eq!(drops.get(), 0);
+
+        // Keep buffer 3: drops 1, 2, 4, and the uncached slot; active uncached resets to None.
+        assert_eq!(cache.evict_all_except(Some(3)), 4);
+        assert_eq!(drops.get(), 4);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.active_buffer_id(), None);
+        assert!(cache.current().is_none());
+
+        // Re-select 3, import 5, then evict_all_except(Some(5)) keeps active 5 intact.
+        import(&mut cache, &sample_desc(3));
+        import(&mut cache, &sample_desc(5));
+        assert_eq!(cache.active_buffer_id(), Some(5));
+        assert_eq!(cache.evict_all_except(Some(5)), 1);
+        assert_eq!(drops.get(), 5);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.active_buffer_id(), Some(5));
+        assert_eq!(cache.current().map(|t| t.id), Some(5));
+
+        // Keeping an absent id clears everything cleanly.
+        assert_eq!(cache.evict_all_except(Some(999)), 1);
+        assert!(cache.is_empty());
+        assert!(cache.current().is_none());
+        assert_eq!(drops.get(), 6);
+
+        // `None` evicts all entries.
+        import(&mut cache, &sample_desc(7));
+        import(&mut cache, &sample_desc(8));
+        assert_eq!(cache.evict_all_except(None), 2);
+        assert!(cache.is_empty());
+        assert_eq!(drops.get(), 8);
     }
 }

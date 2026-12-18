@@ -36,7 +36,7 @@ pub struct PostPass {
 impl PostPass {
     /// Compiles `fragment`, a GLSL 330 fragment shader with the interface above.
     pub fn compile(gl: &Gl, fragment: &str) -> Result<Self, LoadError> {
-        let program = Program::link(gl, VERTEX, fragment).map_err(|e| LoadError(e.to_string()))?;
+        let program = Program::link_uncached(gl, VERTEX, fragment).map_err(|e| LoadError(e.to_string()))?;
         let mut frame_uniform = None;
         let mut resolution_uniform = None;
         let mut time_uniform = None;

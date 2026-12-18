@@ -324,6 +324,72 @@ pub fn find_memory_type_in(
     None
 }
 
+/// Pure-CPU memory-type search matching `type_bits` with `required` flags, preferring
+/// `preferred` flags while avoiding memory types that have any `avoided` flags set.
+///
+/// Falls back to types with `avoided` flags (e.g. unified-memory APUs where every
+/// `HOST_VISIBLE` heap is also `DEVICE_LOCAL`) only when no non-avoided type matches.
+pub fn find_memory_type_avoiding_in(
+    mem_props: &vk::VkPhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::VkFlags,
+    preferred: vk::VkFlags,
+    avoided: vk::VkFlags,
+) -> Option<u32> {
+    let count = (mem_props.memory_type_count as usize).min(vk::VK_MAX_MEMORY_TYPES);
+    let want_both = required | preferred;
+    if avoided != 0 {
+        if preferred != 0 {
+            for (i, mt) in mem_props.memory_types.iter().enumerate().take(count) {
+                if (type_bits & (1u32 << i)) != 0
+                    && (mt.property_flags & want_both) == want_both
+                    && (mt.property_flags & avoided) == 0
+                {
+                    return Some(i as u32);
+                }
+            }
+        }
+        for (i, mt) in mem_props.memory_types.iter().enumerate().take(count) {
+            if (type_bits & (1u32 << i)) != 0
+                && (mt.property_flags & required) == required
+                && (mt.property_flags & avoided) == 0
+            {
+                return Some(i as u32);
+            }
+        }
+    }
+    find_memory_type_in(mem_props, type_bits, required, preferred)
+}
+
+/// Pure-CPU check whether `mem_type_idx` carries `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`.
+#[inline]
+pub fn is_memory_device_local_in(
+    mem_props: &vk::VkPhysicalDeviceMemoryProperties,
+    mem_type_idx: u32,
+) -> bool {
+    let idx = mem_type_idx as usize;
+    idx < (mem_props.memory_type_count as usize).min(vk::VK_MAX_MEMORY_TYPES)
+        && (mem_props.memory_types[idx].property_flags & vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+}
+
+/// Immutable Vulkan compute objects shared across all compute pipelines on a [`VkContext`].
+///
+/// Created lazily on first stream use and destroyed inside [`VkContext::drop`] on the
+/// non-EGL teardown helper thread before `vkDestroyDevice`.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedComputeObjects {
+    /// Immutable linear clamp-to-edge sampler for Y and UV plane reads.
+    pub sampler: vk::VkSampler,
+    /// Descriptor set layout (`binding 0/1 = combined image sampler`, `binding 2 = storage image`).
+    pub set_layout: vk::VkDescriptorSetLayout,
+    /// Compute pipeline layout with 128-byte push constants.
+    pub pipe_layout: vk::VkPipelineLayout,
+    /// Compiled `YUV_TO_RGB_RGBA8_SPV` compute pipeline.
+    pub pipe_rgba8: vk::VkPipeline,
+    /// Compiled `YUV_TO_RGB_FORMATLESS_SPV` compute pipeline when `shaderStorageImageWriteWithoutFormat` is enabled.
+    pub pipe_formatless: Option<vk::VkPipeline>,
+}
+
 /// Live shared Vulkan 1.3 instance + logical device + synchronized decode/compute queues.
 ///
 /// Designed to be shared across multiple concurrent decode streams via `Arc<VkContext>`.
@@ -363,6 +429,7 @@ pub struct VkContext {
     drm_device: Option<DrmDeviceId>,
     decode_queue_lock: Mutex<()>,
     compute_queue_lock: Mutex<()>,
+    shared_compute: Mutex<Option<SharedComputeObjects>>,
     vram_bytes: AtomicU64,
 }
 
@@ -470,16 +537,41 @@ struct VkTeardownHandles {
     device: vk::VkDevice,
     device_wait_idle: vk::PFN_vkDeviceWaitIdle,
     destroy_device: vk::PFN_vkDestroyDevice,
+    shared_compute: Option<SharedComputeObjects>,
+    destroy_pipeline: vk::PFN_vkDestroyPipeline,
+    destroy_pipeline_layout: vk::PFN_vkDestroyPipelineLayout,
+    destroy_descriptor_set_layout: vk::PFN_vkDestroyDescriptorSetLayout,
+    destroy_sampler: vk::PFN_vkDestroySampler,
 }
 
 impl VkTeardownHandles {
     fn destroy(self) {
         // SAFETY: `VkContext::drop` runs only after the last `Arc<VkContext>` is released,
-        // meaning all child Vulkan objects have already been destroyed. Destroying both
-        // `VkDevice` and `VkInstance` releases all driver-side VRAM and worker threads.
+        // meaning all child Vulkan objects have already been destroyed. Shared immutable
+        // compute objects are destroyed after `vkDeviceWaitIdle` and before `vkDestroyDevice`,
+        // then both `VkDevice` and `VkInstance` are destroyed so drivers release all VRAM.
         unsafe {
             if !self.device.is_null() {
                 let _ = (self.device_wait_idle)(self.device);
+                if let Some(sc) = self.shared_compute {
+                    if let Some(p) = sc.pipe_formatless
+                        && !p.is_null()
+                    {
+                        (self.destroy_pipeline)(self.device, p, null());
+                    }
+                    if !sc.pipe_rgba8.is_null() {
+                        (self.destroy_pipeline)(self.device, sc.pipe_rgba8, null());
+                    }
+                    if !sc.pipe_layout.is_null() {
+                        (self.destroy_pipeline_layout)(self.device, sc.pipe_layout, null());
+                    }
+                    if !sc.set_layout.is_null() {
+                        (self.destroy_descriptor_set_layout)(self.device, sc.set_layout, null());
+                    }
+                    if !sc.sampler.is_null() {
+                        (self.destroy_sampler)(self.device, sc.sampler, null());
+                    }
+                }
                 (self.destroy_device)(self.device, null());
             }
             if !self.instance.is_null() {
@@ -970,6 +1062,7 @@ impl VkContext {
             drm_device: cand.drm_device,
             decode_queue_lock: Mutex::new(()),
             compute_queue_lock: Mutex::new(()),
+            shared_compute: Mutex::new(None),
             vram_bytes: AtomicU64::new(0),
         }))
     }
@@ -1051,6 +1144,21 @@ impl VkContext {
         }
     }
 
+    /// Return the device-shared immutable compute objects, initializing them once via `init`
+    /// under an internal mutex so concurrent streams share a single compiled SPIR-V pipeline set.
+    pub fn get_or_init_compute_objects(
+        &self,
+        init: impl FnOnce(&Self) -> Result<SharedComputeObjects, String>,
+    ) -> Result<SharedComputeObjects, String> {
+        let mut guard = self.shared_compute.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(objs) = *guard {
+            return Ok(objs);
+        }
+        let objs = init(self)?;
+        *guard = Some(objs);
+        Ok(objs)
+    }
+
     /// Find a memory type index matching `type_bits`, requiring `required` flags and
     /// preferring `preferred` flags when available.
     #[inline]
@@ -1063,6 +1171,26 @@ impl VkContext {
         find_memory_type_in(&self.mem_props, type_bits, required, preferred)
     }
 
+    /// Find a memory type index matching `type_bits` and `required` flags, preferring
+    /// `preferred` flags while avoiding memory types carrying `avoided` flags (e.g.
+    /// `DEVICE_LOCAL` on host-visible staging buffers) unless no other type matches.
+    #[inline]
+    pub fn find_memory_type_avoiding(
+        &self,
+        type_bits: u32,
+        required: vk::VkFlags,
+        preferred: vk::VkFlags,
+        avoided: vk::VkFlags,
+    ) -> Option<u32> {
+        find_memory_type_avoiding_in(&self.mem_props, type_bits, required, preferred, avoided)
+    }
+
+    /// Whether memory type `mem_type_idx` is `DEVICE_LOCAL` (counted in [`Self::vram_bytes`]).
+    #[inline]
+    pub fn is_memory_device_local(&self, mem_type_idx: u32) -> bool {
+        is_memory_device_local_in(&self.mem_props, mem_type_idx)
+    }
+
     /// Whether memory type `mem_type_idx` is `HOST_COHERENT`.
     #[inline]
     pub fn is_memory_host_coherent(&self, mem_type_idx: u32) -> bool {
@@ -1072,7 +1200,8 @@ impl VkContext {
                 != 0
     }
 
-    /// Allocate `VkDeviceMemory` and account its size in [`Self::vram_bytes`].
+    /// Allocate `VkDeviceMemory` and account its size in [`Self::vram_bytes`] when the chosen
+    /// memory type is `DEVICE_LOCAL`.
     pub fn alloc_memory(&self, info: &vk::VkMemoryAllocateInfo) -> Result<vk::VkDeviceMemory, String> {
         let mut mem = vk::VkDeviceMemory::NULL;
         // SAFETY: `self.device` is live and `info` is a valid `VkMemoryAllocateInfo`.
@@ -1085,17 +1214,23 @@ impl VkContext {
                 vk::vk_result_name(e)
             )
         })?;
-        self.vram_bytes.fetch_add(info.allocation_size, Ordering::Relaxed);
+        if self.is_memory_device_local(info.memory_type_index) {
+            self.vram_bytes.fetch_add(info.allocation_size, Ordering::Relaxed);
+        }
         Ok(mem)
     }
 
-    /// Free `VkDeviceMemory` previously allocated via [`Self::alloc_memory`].
-    pub fn free_memory(&self, mem: vk::VkDeviceMemory, size: vk::VkDeviceSize) {
+    /// Free `VkDeviceMemory` previously allocated via [`Self::alloc_memory`], decrementing
+    /// [`Self::vram_bytes`] only when `in_vram` is `true` (matching `DEVICE_LOCAL` at alloc time).
+    pub fn free_memory_with_vram(&self, mem: vk::VkDeviceMemory, size: vk::VkDeviceSize, in_vram: bool) {
         if mem.is_null() {
             return;
         }
         // SAFETY: `mem` belongs to `self.device` and is no longer referenced by GPU work.
         unsafe { (self.dev_fn.free_memory)(self.device, mem, null()) };
+        if !in_vram {
+            return;
+        }
         let mut cur = self.vram_bytes.load(Ordering::Relaxed);
         loop {
             let next = cur.saturating_sub(size);
@@ -1106,7 +1241,7 @@ impl VkContext {
         }
     }
 
-    /// Total bytes currently allocated via [`Self::alloc_memory`] across all streams on this device.
+    /// Total `DEVICE_LOCAL` bytes currently allocated via [`Self::alloc_memory`] on this device.
     #[inline]
     pub fn vram_bytes(&self) -> u64 {
         self.vram_bytes.load(Ordering::Relaxed)
@@ -1132,12 +1267,18 @@ impl Drop for VkContext {
         if self.device.is_null() && self.instance.is_null() {
             return;
         }
+        let shared_compute = self.shared_compute.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         let handles = VkTeardownHandles {
             instance: self.instance,
             destroy_instance: self.inst_fn.destroy_instance,
             device: self.device,
             device_wait_idle: self.dev_fn.device_wait_idle,
             destroy_device: self.dev_fn.destroy_device,
+            shared_compute,
+            destroy_pipeline: self.dev_fn.destroy_pipeline,
+            destroy_pipeline_layout: self.dev_fn.destroy_pipeline_layout,
+            destroy_descriptor_set_layout: self.dev_fn.destroy_descriptor_set_layout,
+            destroy_sampler: self.dev_fn.destroy_sampler,
         };
         self.device = vk::VkDevice::NULL;
         self.instance = vk::VkInstance::NULL;
@@ -1305,6 +1446,61 @@ mod tests {
             Some(1)
         );
         assert_eq!(find_memory_type_in(&mp, 0b010, 0, vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), Some(1));
+    }
+
+    #[test]
+    fn memory_type_avoiding_prefers_system_ram_over_rebar_and_falls_back_on_apu() {
+        // Discrete GPU with ReBAR type 0 (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
+        // and system RAM type 1 (HOST_VISIBLE | HOST_COHERENT).
+        let mut dgpu = vk::VkPhysicalDeviceMemoryProperties { memory_type_count: 3, ..Default::default() };
+        dgpu.memory_types[0].property_flags = vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        dgpu.memory_types[1].property_flags =
+            vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        dgpu.memory_types[2].property_flags = vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+
+        assert_eq!(
+            find_memory_type_avoiding_in(
+                &dgpu,
+                0b111,
+                vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            ),
+            Some(1)
+        );
+        // If only type 0 (ReBAR) and type 2 (non-coherent sysram) are allowed, avoiding DEVICE_LOCAL
+        // still picks type 2 over ReBAR.
+        assert_eq!(
+            find_memory_type_avoiding_in(
+                &dgpu,
+                0b101,
+                vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            ),
+            Some(2)
+        );
+        assert!(is_memory_device_local_in(&dgpu, 0));
+        assert!(!is_memory_device_local_in(&dgpu, 1));
+        assert!(!is_memory_device_local_in(&dgpu, 99));
+
+        // Unified-memory APU: every HOST_VISIBLE heap is also DEVICE_LOCAL -> clean fallback.
+        let mut apu = vk::VkPhysicalDeviceMemoryProperties { memory_type_count: 1, ..Default::default() };
+        apu.memory_types[0].property_flags = vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        assert_eq!(
+            find_memory_type_avoiding_in(
+                &apu,
+                0b1,
+                vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            ),
+            Some(0)
+        );
     }
 
     #[test]

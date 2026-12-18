@@ -1,6 +1,7 @@
 //! Wallpaper loading, transition ghost capture, and plugin/video/scene routing.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use wepaper_engine::doc::{Kind as ProjectKind, Project};
@@ -8,13 +9,44 @@ use wepaper_engine::scene::FrameInput;
 use wepaper_engine::video::VideoInstance;
 use wepaper_engine::{Wallpaper, gpu};
 
-use super::backend::paint_wallpaper;
+use super::backend::{GlPipeline, paint_wallpaper};
 use super::scene_pool::SharedScene;
 use super::settings::{Renderer, Shown};
 use super::{
-    Backend, Daemon, PAGE_PATIENCE, SlotMedia, control, fade, fill_to_fit, look, look_framing, plugins, shm,
-    wayland,
+    Backend, Daemon, PAGE_PATIENCE, SlotMedia, control, fade, fill_code, fill_to_fit, look, look_framing,
+    look_visual_bits, plugins, shm, wayland,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GhostMediaKey {
+    Scene(u64),
+    Video(usize),
+}
+
+/// Cache key for sharing one pooled `Rc<gpu::Target>` ghost across identical outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GhostShareKey {
+    media: GhostMediaKey,
+    size: (u32, u32),
+    fill: u8,
+    look_bits: [u32; 8],
+}
+
+/// Validated metadata for a wallpaper folder read purely from disk (zero GPU/state mutation).
+struct Preflight {
+    canonical_dir: PathBuf,
+    is_plugin: bool,
+    target_dir: PathBuf,
+    target_kind: ProjectKind,
+}
+
+/// How [`Daemon::load_prepared`] obtains the transition ghost for an output.
+enum PreCapturedGhost {
+    /// Capture the ghost from the currently attached media inside `load_prepared`.
+    Capture,
+    /// Use a ghost already captured before a batch detach (skipping redundant detach).
+    Use(Option<fade::Ghost>),
+}
 
 /// Reads `project.json` without touching OpenGL so CPU mode can route video and plugin
 /// wallpapers without loading EGL/llvmpipe.
@@ -28,13 +60,123 @@ fn open_project(wallpaper: &Path) -> Result<(PathBuf, Project), String> {
     Ok((dir, Project::parse(&document)))
 }
 
+/// Pure filesystem preflight validation for `wallpaper` (follows `Preset` dependencies).
+///
+/// Rejects missing folders/files, preset-of-preset cycles, and unsupported kinds before any
+/// existing output media is detached.
+fn preflight_project(wallpaper: &Path, has_plugin: impl Fn(&str) -> bool) -> Result<Preflight, String> {
+    let (dir, project) = open_project(wallpaper)?;
+    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    if has_plugin(project.kind.name()) {
+        return Ok(Preflight {
+            canonical_dir: canonical_dir.clone(),
+            is_plugin: true,
+            target_dir: canonical_dir,
+            target_kind: project.kind,
+        });
+    }
+    let (target_dir_raw, target_project) = if project.kind == ProjectKind::Preset {
+        let dependency = project
+            .dependency
+            .as_deref()
+            .ok_or_else(|| "the preset does not say which wallpaper it is for".to_owned())?;
+        let dep_path = wepaper_engine::locate::wallpaper(dependency)
+            .ok_or_else(|| format!("the preset is for wallpaper {dependency}, which is not installed"))?;
+        let (dep_dir, dep_proj) = open_project(&dep_path)?;
+        if dep_proj.kind == ProjectKind::Preset {
+            return Err("a preset of a preset".to_owned());
+        }
+        (dep_dir, dep_proj)
+    } else {
+        (dir, project)
+    };
+    let target_dir = target_dir_raw.canonicalize().unwrap_or_else(|_| target_dir_raw.clone());
+    match target_project.kind {
+        ProjectKind::Video => {
+            let video_path = target_dir_raw.join(&target_project.file);
+            if !video_path.is_file() {
+                return Err(format!("{} did not open", video_path.display()));
+            }
+        }
+        ProjectKind::Scene => {
+            let scene_file = target_dir_raw.join(&target_project.file);
+            let pkg_file = target_dir_raw.join("scene.pkg");
+            if !scene_file.is_file() && !pkg_file.is_file() {
+                return Err(format!("{}: scene files not found", target_dir_raw.display()));
+            }
+        }
+        other => {
+            return Err(format!("{} wallpapers are not drawn by the engine", other.name()));
+        }
+    }
+    Ok(Preflight { canonical_dir, is_plugin: false, target_dir, target_kind: target_project.kind })
+}
+
+/// Whether switching target outputs should detach old media (letting `SharedScene` and
+/// `VulkanDevicePool` drop to 0 active sessions -> `destroy_if_idle()`) BEFORE loading
+/// the new wallpaper.
+///
+/// Prevents 2-session Vulkan Video overlap (`active_sessions: 1 -> 2 -> 1`, never hitting `0`)
+/// and cuts peak switch VRAM while preserving reuse when re-showing the same wallpaper and
+/// keeping plugin linger behavior intact.
+pub(super) fn should_detach_before_load(
+    is_plugin: bool,
+    any_has_media: bool,
+    reuses_existing_target: bool,
+) -> bool {
+    !is_plugin && any_has_media && !reuses_existing_target
+}
+
 impl Daemon {
+    /// Returns a GPU ghost target to `TargetPool` once its last `Rc` drops, assuming `gl` is
+    /// already current on this thread (does not disturb `gl.current_surface`).
+    pub(super) fn retire_ghost_with_gl(gl: &mut GlPipeline, ghost: fade::Ghost, trim_pool: bool) {
+        if let fade::GhostPicture::Gpu(target_rc) = ghost.picture
+            && let Ok(target) = Rc::try_unwrap(target_rc)
+        {
+            gl.engine.pool().give(target);
+            if trim_pool {
+                gl.engine.pool().trim();
+            }
+        }
+    }
+
+    /// Returns a GPU ghost target to `TargetPool` from outside a monitor draw pass.
+    pub(super) fn retire_ghost_surfaceless(
+        backend: &mut Backend,
+        ghost: Option<fade::Ghost>,
+        trim_pool: bool,
+    ) {
+        let Some(ghost) = ghost else { return };
+        if let fade::GhostPicture::Gpu(target_rc) = ghost.picture
+            && let Ok(target) = Rc::try_unwrap(target_rc)
+            && let Some(gl) = backend.gl_mut()
+        {
+            let can_trim = trim_pool && gl.make_current_surfaceless().is_ok();
+            gl.engine.pool().give(target);
+            if can_trim {
+                gl.engine.pool().trim();
+            }
+        }
+    }
+
     /// Captures the current monitor image as a `fade::Ghost` right before replacing its wallpaper.
     pub(super) fn capture_ghost(
         &mut self,
         id: u32,
         old_clock: f64,
         transition: Duration,
+    ) -> Option<fade::Ghost> {
+        let mut cache = Vec::new();
+        self.capture_ghost_shared(id, old_clock, transition, &mut cache)
+    }
+
+    fn capture_ghost_shared(
+        &mut self,
+        id: u32,
+        old_clock: f64,
+        transition: Duration,
+        cache: &mut Vec<(GhostShareKey, Rc<gpu::Target>)>,
     ) -> Option<fade::Ghost> {
         if transition.is_zero() {
             return None;
@@ -57,15 +199,46 @@ impl Daemon {
 
         match self.active_renderer {
             Renderer::Gpu => {
-                sheet.egl.as_ref()?;
-                let size = sheet.buffer_size.max((1, 1));
+                let was_dmabuf = sheet.has_dmabuf_active();
+                if sheet.egl.is_none() && !was_dmabuf {
+                    return None;
+                }
+                let size =
+                    if sheet.egl.is_some() { sheet.buffer_size.max((1, 1)) } else { target_size.max((1, 1)) };
+                let share_key = slot
+                    .ghost
+                    .is_none()
+                    .then(|| match &slot.media {
+                        SlotMedia::Scene(sid) => Some(GhostShareKey {
+                            media: GhostMediaKey::Scene(*sid),
+                            size,
+                            fill: fill_code(fill),
+                            look_bits: look_visual_bits(&look),
+                        }),
+                        SlotMedia::Video(Wallpaper::Video(video)) => Some(GhostShareKey {
+                            media: GhostMediaKey::Video(Rc::as_ptr(video.stream()) as usize),
+                            size,
+                            fill: fill_code(fill),
+                            look_bits: look_visual_bits(&look),
+                        }),
+                        _ => None,
+                    })
+                    .flatten();
+                if let Some(key) = share_key
+                    && let Some((_, cached)) = cache.iter().find(|(k, _)| *k == key)
+                {
+                    return Some(fade::Ghost::gpu(Rc::clone(cached), transition));
+                }
                 let Backend::Gpu { gl, .. } = &mut self.backend else { return None };
                 if gl.make_current_surfaceless().is_err() {
                     return None;
                 }
                 let input =
                     FrameInput { time: old_clock, pointer, pointer_down, daytime: control::daytime() };
-                let picture = gpu::Target::new(gl.engine.gl(), size.0, size.1, gpu::TextureFormat::Rgba8)
+                let picture = gl
+                    .engine
+                    .pool()
+                    .take(size.0, size.1, gpu::TextureFormat::Rgba8)
                     .inspect_err(|e| log::warn!("{e}"))
                     .ok()?;
                 let to = Some(picture.framebuffer());
@@ -87,20 +260,30 @@ impl Daemon {
                         )
                     }),
                     SlotMedia::Video(wallpaper) => {
+                        if was_dmabuf {
+                            wallpaper.flush_direct_to_gl();
+                        }
                         paint_wallpaper(gl, wallpaper, look, old_clock, &input, to, size, true, false)
                     }
                     SlotMedia::None => false,
                 };
                 if !drew {
+                    gl.engine.pool().give(picture);
                     return None;
                 }
-                if let (Some(before), Some(pass)) = (&mut slot.ghost, &mut gl.fade_pass)
+                if let Some(before) = &mut slot.ghost
                     && before.size() == size
                     && let Some(left) = before.left(now)
                     && let Some(prev_target) = before.picture.as_gpu()
+                    && gl.ensure_fade_pass().is_some()
+                    && let Some(pass) = &mut gl.fade_pass
                 {
                     pass.set("u_Amount", left);
                     gl.engine.lay_over(pass, prev_target, to, size);
+                }
+                let picture = Rc::new(picture);
+                if let Some(key) = share_key {
+                    cache.push((key, Rc::clone(&picture)));
                 }
                 Some(fade::Ghost::gpu(picture, transition))
             }
@@ -169,10 +352,152 @@ impl Daemon {
         }
     }
 
+    /// Shows `shown` across all target `ids` without overlapping the old and new wallpapers.
+    ///
+    /// Preflight-validates `folder` purely on disk first, captures one shared pooled ghost
+    /// across identical outputs, detaches all old media and flushes GL/Vulkan reclamation
+    /// (`active_sessions -> 0` -> `destroy_if_idle()`), then loads the new wallpaper (rolling
+    /// back to each output's previous wallpaper on rare post-detach load errors).
+    pub(super) fn show_on_outputs(
+        &mut self,
+        ids: &[u32],
+        folder: &Path,
+        shown: &Shown,
+    ) -> (bool, Option<String>) {
+        let preflight = match preflight_project(folder, |kind| self.plugins.renderer_for(kind).is_some()) {
+            Ok(p) => p,
+            Err(why) => return (false, Some(why)),
+        };
+
+        let any_has_media = ids.iter().any(|id| self.slots.get(id).is_some_and(|s| s.media.is_some()));
+        let reuses_existing_target = match preflight.target_kind {
+            ProjectKind::Scene => ids.iter().any(|&id| {
+                let Some(slot) = self.slots.get(&id) else { return false };
+                let Some(sid) = slot.media.scene_id() else { return false };
+                let rate_bits = slot.shown.look.rate.to_bits();
+                self.shared_scenes.get(&sid).is_some_and(|s| {
+                    s.folder == preflight.target_dir
+                        && s.properties == shown.properties
+                        && s.edits == shown.edits
+                        && s.rate_bits == rate_bits
+                })
+            }),
+            ProjectKind::Video => ids.iter().any(|&id| {
+                let Some(slot) = self.slots.get(&id) else { return false };
+                matches!(slot.media, SlotMedia::Video(_))
+                    && slot.shown.wallpaper.as_deref().is_some_and(|w| {
+                        let c = w.canonicalize().unwrap_or_else(|_| w.to_owned());
+                        c == preflight.canonical_dir || c == preflight.target_dir
+                    })
+            }),
+            _ => false,
+        };
+
+        if !should_detach_before_load(preflight.is_plugin, any_has_media, reuses_existing_target) {
+            let mut failure = None;
+            let mut any = false;
+            for &id in ids {
+                match self.load_prepared(id, shown, PreCapturedGhost::Capture, true) {
+                    Ok(()) => {
+                        any = true;
+                        if let Some(slot) = self.slots.get_mut(&id) {
+                            slot.shown =
+                                Shown { fill: slot.shown.fill, look: slot.shown.look, ..shown.clone() };
+                        }
+                    }
+                    Err(why) => failure = failure.or(Some(why)),
+                }
+            }
+            if any {
+                self.release();
+            }
+            return (any, failure);
+        }
+
+        struct SavedOutput {
+            id: u32,
+            prev_shown: Shown,
+            was_scene: bool,
+            ghost: Option<fade::Ghost>,
+        }
+
+        let transition = Duration::from_secs_f32(self.settings.transition);
+        let mut ghost_cache: Vec<(GhostShareKey, Rc<gpu::Target>)> = Vec::new();
+        let mut saved: Vec<SavedOutput> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let (prev_shown, was_scene, old_clock) = match self.slots.get(&id) {
+                Some(slot) => {
+                    let was_scene = slot.media.scene_id().is_some();
+                    let old_clock = match &slot.media {
+                        SlotMedia::Scene(sid) => self.shared_scenes.get(sid).map_or(0.0, |s| s.clock),
+                        _ => slot.clock,
+                    };
+                    (slot.shown.clone(), was_scene, old_clock)
+                }
+                None => continue,
+            };
+            let ghost = self.capture_ghost_shared(id, old_clock, transition, &mut ghost_cache);
+            saved.push(SavedOutput { id, prev_shown, was_scene, ghost });
+        }
+        drop(ghost_cache);
+
+        let mut detached_any = false;
+        for item in &saved {
+            self.release_slot_dmabuf(item.id);
+            detached_any |= self.detach_slot_media(item.id);
+            if let Some(old_ghost) = self.slots.get_mut(&item.id).and_then(|s| s.ghost.take()) {
+                Self::retire_ghost_surfaceless(&mut self.backend, Some(old_ghost), false);
+            }
+        }
+        if detached_any {
+            self.release();
+            self.backend.finish_gl();
+        }
+
+        let mut failure = None;
+        let mut any = false;
+        for item in saved {
+            let SavedOutput { id, prev_shown, was_scene, ghost } = item;
+            match self.load_prepared(id, shown, PreCapturedGhost::Use(ghost), true) {
+                Ok(()) => {
+                    any = true;
+                    if let Some(slot) = self.slots.get_mut(&id) {
+                        let now_scene = slot.media.scene_id().is_some();
+                        if was_scene && !now_scene {
+                            slot.renew_swapchain = true;
+                        }
+                        slot.shown = Shown { fill: slot.shown.fill, look: slot.shown.look, ..shown.clone() };
+                    }
+                }
+                Err(why) => {
+                    failure = failure.or(Some(why));
+                    if prev_shown.wallpaper.is_some() {
+                        let _ = self.load_prepared(id, &prev_shown, PreCapturedGhost::Use(None), true);
+                    }
+                }
+            }
+        }
+        self.release();
+        (any, failure)
+    }
+
     /// Loads what `shown` says for an output: the wallpaper, with its property values
     /// and with what was changed inside it. On failure the output keeps what it had.
     pub(super) fn load(&mut self, id: u32, shown: &Shown) -> Result<(), String> {
+        self.load_prepared(id, shown, PreCapturedGhost::Capture, false)
+    }
+
+    fn load_prepared(
+        &mut self,
+        id: u32,
+        shown: &Shown,
+        mut ghost_mode: PreCapturedGhost,
+        defer_release: bool,
+    ) -> Result<(), String> {
         let Some(folder) = shown.wallpaper.as_deref() else {
+            if let PreCapturedGhost::Use(ghost) = ghost_mode {
+                Self::retire_ghost_surfaceless(&mut self.backend, ghost, false);
+            }
             return Err("there is no wallpaper to load".to_owned());
         };
         let began = Instant::now();
@@ -199,7 +524,15 @@ impl Daemon {
             }
         }
 
-        let (dir, project) = open_project(folder)?;
+        let (dir, project) = match open_project(folder) {
+            Ok(pair) => pair,
+            Err(why) => {
+                if let PreCapturedGhost::Use(ghost) = ghost_mode {
+                    Self::retire_ghost_surfaceless(&mut self.backend, ghost, false);
+                }
+                return Err(why);
+            }
+        };
         let kind = project.kind.name();
         let name = self.name_of(id).unwrap_or_default();
         let properties: Vec<(String, wepaper_json::Value)> =
@@ -366,6 +699,9 @@ impl Daemon {
 
         let transition = Duration::from_secs_f32(self.settings.transition);
         if !self.slots.contains_key(&id) {
+            if let PreCapturedGhost::Use(ghost) = ghost_mode {
+                Self::retire_ghost_surfaceless(&mut self.backend, ghost, false);
+            }
             // Output disappeared mid-load: clean up any newly created shared scene ref.
             if let Ok(Loaded::SharedScene(sid)) = loaded
                 && let Some(shared) = self.shared_scenes.get_mut(&sid)
@@ -380,19 +716,39 @@ impl Daemon {
 
         match loaded {
             Ok(made) => {
-                // Capture old clock BEFORE resetting `slot.clock = 0.0` so ghosts don't jump to t=0!
-                let old_clock = match self.slots.get(&id).map(|s| &s.media) {
-                    Some(SlotMedia::Scene(sid)) => self.shared_scenes.get(sid).map_or(0.0, |s| s.clock),
-                    _ => self.slots.get(&id).map_or(0.0, |s| s.clock),
-                };
-                let new_ghost = match &made {
-                    Loaded::SharedScene(_) | Loaded::Video(_) => {
-                        self.capture_ghost(id, old_clock, transition)
+                let was_scene = self.slots.get(&id).is_some_and(|s| s.media.scene_id().is_some());
+                let (new_ghost, had_media) = match &mut ghost_mode {
+                    PreCapturedGhost::Capture => {
+                        // Capture old clock BEFORE resetting `slot.clock = 0.0` so ghosts don't jump to t=0!
+                        let old_clock = match self.slots.get(&id).map(|s| &s.media) {
+                            Some(SlotMedia::Scene(sid)) => {
+                                self.shared_scenes.get(sid).map_or(0.0, |s| s.clock)
+                            }
+                            _ => self.slots.get(&id).map_or(0.0, |s| s.clock),
+                        };
+                        let new_ghost = match &made {
+                            Loaded::SharedScene(_) | Loaded::Video(_) => {
+                                self.capture_ghost(id, old_clock, transition)
+                            }
+                            Loaded::Plugin(_) => None,
+                        };
+                        // Detach previous media AFTER capturing the ghost.
+                        self.release_slot_dmabuf(id);
+                        let had_media = self.detach_slot_media(id);
+                        (new_ghost, had_media)
                     }
-                    Loaded::Plugin(_) => None,
+                    PreCapturedGhost::Use(pre) => {
+                        let pre = pre.take();
+                        let new_ghost = match &made {
+                            Loaded::SharedScene(_) | Loaded::Video(_) => pre,
+                            Loaded::Plugin(_) => {
+                                Self::retire_ghost_surfaceless(&mut self.backend, pre, false);
+                                None
+                            }
+                        };
+                        (new_ghost, false)
+                    }
                 };
-                // Detach previous media AFTER capturing the ghost.
-                let had_media = self.detach_slot_media(id);
                 let now = Instant::now();
                 let slot = self.slots.get_mut(&id).expect("checked above");
                 slot.clock = 0.0;
@@ -400,18 +756,19 @@ impl Daemon {
                 slot.due = now;
                 slot.stale = true;
                 slot.error = None;
+                slot.rejected_dmabuf_format = None;
                 slot.loads += 1;
                 slot.title = project.title.clone();
                 if slot.paused {
                     slot.paused_since = Some(now);
                     slot.pause_tier = 1;
                 }
-                match made {
+                let retired_ghost = match made {
                     Loaded::SharedScene(sid) => {
                         let fill = slot.shown.fill.unwrap_or(self.settings.fill);
                         let frame = slot.shown.look.frame();
                         let paused = slot.paused;
-                        slot.ghost = new_ghost;
+                        let retired = std::mem::replace(&mut slot.ghost, new_ghost);
                         slot.media = SlotMedia::Scene(sid);
                         slot.arriving = None;
                         slot.linger = false;
@@ -439,6 +796,7 @@ impl Daemon {
                                 }
                             }
                         }
+                        retired
                     }
                     Loaded::Video(mut wallpaper) => {
                         wallpaper.set_fill(slot.shown.fill.unwrap_or(self.settings.fill));
@@ -446,7 +804,10 @@ impl Daemon {
                         wallpaper.set_frame(slot.shown.look.frame());
                         wallpaper.set_paused(slot.paused);
                         let paused = slot.paused;
-                        slot.ghost = new_ghost;
+                        let retired = std::mem::replace(&mut slot.ghost, new_ghost);
+                        if was_scene {
+                            slot.renew_swapchain = true;
+                        }
                         slot.media = SlotMedia::Video(wallpaper);
                         slot.arriving = None;
                         slot.linger = false;
@@ -464,6 +825,7 @@ impl Daemon {
                                 }
                             }
                         }
+                        retired
                     }
                     Loaded::Plugin(mut renderer) => {
                         if slot.paused {
@@ -476,7 +838,7 @@ impl Daemon {
                             device.turn(if slot.paused { Duration::ZERO } else { transition });
                         }
                         slot.stage = None;
-                        slot.ghost = None;
+                        let retired = slot.ghost.take();
                         let is_head = self.display.heads.iter().any(|head| head.id == id);
                         if let Some(mut before) = slot.renderer.replace(renderer)
                             && is_head
@@ -488,10 +850,14 @@ impl Daemon {
                             slot.linger |= had_media;
                             slot.arriving = Some(Instant::now() + PAGE_PATIENCE);
                         }
+                        retired
                     }
-                }
+                };
+                Self::retire_ghost_surfaceless(&mut self.backend, retired_ghost, false);
                 self.sound_dirty = true;
-                self.release();
+                if !defer_release {
+                    self.release();
+                }
                 log::info!(
                     "{name}: playing \"{}\" ({}), loaded in {} ms",
                     project.title,
@@ -508,11 +874,103 @@ impl Daemon {
                 Ok(())
             }
             Err(error) => {
+                if let PreCapturedGhost::Use(ghost) = ghost_mode {
+                    Self::retire_ghost_surfaceless(&mut self.backend, ghost, false);
+                }
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.error = Some(error.clone());
                 }
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GhostMediaKey, GhostShareKey, ProjectKind, preflight_project, should_detach_before_load};
+
+    #[test]
+    fn detach_before_load_policy_avoids_overlap_while_preserving_reuse_and_plugins() {
+        // Switching away from any loaded scene/video to a different wallpaper detaches first.
+        assert!(should_detach_before_load(false, true, false));
+        // Empty outputs have nothing to detach.
+        assert!(!should_detach_before_load(false, false, false));
+        // Re-showing the exact same scene/video reuses existing state without detaching.
+        assert!(!should_detach_before_load(false, true, true));
+        // Plugin renderers preserve linger/arriving semantics.
+        assert!(!should_detach_before_load(true, true, false));
+    }
+
+    #[test]
+    fn ghost_share_key_matches_identical_outputs_and_splits_on_size_fill_or_look() {
+        let base =
+            GhostShareKey { media: GhostMediaKey::Scene(1), size: (2560, 1440), fill: 0, look_bits: [0; 8] };
+        assert_eq!(base, GhostShareKey { ..base });
+        assert_ne!(base, GhostShareKey { media: GhostMediaKey::Scene(2), ..base });
+        assert_ne!(base, GhostShareKey { size: (1920, 1080), ..base });
+        assert_ne!(base, GhostShareKey { fill: 1, ..base });
+        assert_ne!(base, GhostShareKey { look_bits: [1, 0, 0, 0, 0, 0, 0, 0], ..base });
+    }
+
+    #[test]
+    fn preflight_validates_files_kinds_and_presets_before_detaching() {
+        let root = std::env::temp_dir().join(format!("wepaper-preflight-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Valid video folder passes preflight.
+        let video_dir = root.join("video-ok");
+        std::fs::create_dir_all(&video_dir).unwrap();
+        std::fs::write(video_dir.join("project.json"), r#"{"type":"video","file":"clip.mp4"}"#).unwrap();
+        std::fs::write(video_dir.join("clip.mp4"), b"dummy").unwrap();
+        let ok = preflight_project(&video_dir, |_| false).expect("valid video preflight");
+        assert!(!ok.is_plugin);
+        assert_eq!(ok.target_kind, ProjectKind::Video);
+
+        // Missing video file fails preflight before touching outputs.
+        let missing_vid = root.join("video-missing");
+        std::fs::create_dir_all(&missing_vid).unwrap();
+        std::fs::write(missing_vid.join("project.json"), r#"{"type":"video","file":"gone.mp4"}"#).unwrap();
+        assert!(preflight_project(&missing_vid, |_| false).is_err());
+
+        // Valid scene with scene.pkg passes preflight.
+        let scene_dir = root.join("scene-ok");
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        std::fs::write(scene_dir.join("project.json"), r#"{"type":"scene","file":"scene.json"}"#).unwrap();
+        std::fs::write(scene_dir.join("scene.pkg"), b"PKGV").unwrap();
+        let ok_scene = preflight_project(&scene_dir, |_| false).expect("valid scene preflight");
+        assert_eq!(ok_scene.target_kind, ProjectKind::Scene);
+
+        // Web wallpaper rejected when no plugin handles it, accepted when plugin exists.
+        let web_dir = root.join("web-item");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("project.json"), r#"{"type":"web","file":"index.html"}"#).unwrap();
+        assert!(preflight_project(&web_dir, |_| false).is_err());
+        let ok_web = preflight_project(&web_dir, |k| k == "web").expect("plugin web preflight");
+        assert!(ok_web.is_plugin);
+
+        // Preset targeting a valid video resolves to the video target.
+        let preset_dir = root.join("preset-ok");
+        std::fs::create_dir_all(&preset_dir).unwrap();
+        std::fs::write(
+            preset_dir.join("project.json"),
+            format!(r#"{{"type":"preset","dependency":"{}"}}"#, video_dir.display()),
+        )
+        .unwrap();
+        let ok_preset = preflight_project(&preset_dir, |_| false).expect("valid preset preflight");
+        assert_eq!(ok_preset.target_kind, ProjectKind::Video);
+
+        // Preset of a preset fails preflight cleanly.
+        let nested_preset = root.join("preset-nested");
+        std::fs::create_dir_all(&nested_preset).unwrap();
+        std::fs::write(
+            nested_preset.join("project.json"),
+            format!(r#"{{"type":"preset","dependency":"{}"}}"#, preset_dir.display()),
+        )
+        .unwrap();
+        assert!(preflight_project(&nested_preset, |_| false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

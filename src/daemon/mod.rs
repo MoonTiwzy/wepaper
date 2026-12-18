@@ -144,6 +144,9 @@ struct Slot {
     loads: u64,
     /// The wallpaper changed: what the monitor showed before, fading from over the new one.
     ghost: Option<fade::Ghost>,
+    /// Renew this monitor's EGL swapchain once after exiting a scene or finishing a crossfade
+    /// so overgrown 3-4-buffer swapchains shrink cleanly back to 2 buffers without flicker.
+    renew_swapchain: bool,
     /// The plugin that drew here before, kept until what comes after it is in view:
     /// a monitor is never left with nothing on it between two wallpapers.
     retiring: Option<plugins::Renderer>,
@@ -159,6 +162,9 @@ struct Slot {
     frames: (Instant, u32, u32),
     /// Last `(shared_owner_id, frame_serial)` presented on this slot when sharing a CPU `wl_shm` pool.
     last_shared_frame: (u32, u64),
+    /// Cached unsupported `(fourcc, modifier)` rejected by the compositor for direct DMA-BUF
+    /// presentation; suppresses per-frame re-probing until wallpaper or hardware-decode changes.
+    rejected_dmabuf_format: Option<(u32, u64)>,
 }
 
 impl Slot {
@@ -183,12 +189,14 @@ impl Slot {
             stage: None,
             loads: 0,
             ghost: None,
+            renew_swapchain: false,
             retiring: None,
             handed: None,
             arriving: None,
             linger: false,
             frames: (now, 0, 0),
             last_shared_frame: (0, 0),
+            rejected_dmabuf_format: None,
         }
     }
 }
@@ -235,6 +243,9 @@ struct Daemon {
     last_gl_draw: Option<Instant>,
     /// When what a wallpaper that went left behind is given back once more.
     release_at: Option<Instant>,
+    /// Deferred global `backend.trim_paused()` waiting for another monitor's pre-Tier-3 video
+    /// to finish entering Tier 3 or resume before trimming paused embedded scene videos.
+    deferred_pause_trim: bool,
     /// How many videos are being re-encoded right now.
     optimising: usize,
     plugins: plugins::Plugins,
@@ -457,6 +468,7 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
         last_upkeep: now,
         last_gl_draw: None,
         release_at: None,
+        deferred_pause_trim: false,
         optimising: 0,
         plugins,
         sounding: Vec::new(),
@@ -487,6 +499,10 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
     if let Some(gl) = daemon.backend.gl_mut() {
         let _ = gl.make_current_surfaceless();
     }
+    let shutdown_heads: Vec<u32> = daemon.display.heads.iter().map(|h| h.id).collect();
+    for id in shutdown_heads {
+        daemon.release_slot_dmabuf(id);
+    }
     daemon.slots.clear();
     daemon.shared_scenes.clear();
     daemon.shared_shm.clear();
@@ -514,6 +530,8 @@ impl Daemon {
                     entry.chain.on_release(head_id, slot_idx, generation);
                 }
             }
+            // Drain release events for direct `zwp_linux_dmabuf_v1` video buffers.
+            self.drain_dmabuf_releases();
             // Our objects live on a queue of their own; what a library made on the
             // connection's first queue (the driver's buffers, since it stopped keeping a
             // queue for them) is read by nobody unless it is read here, and every event
@@ -611,6 +629,74 @@ impl Daemon {
         self.backend.gl().is_some_and(GlPipeline::shaders_use_time)
     }
 
+    fn drop_slot_dmabuf_only(&mut self, id: u32) {
+        let pinned = self
+            .display
+            .heads
+            .iter_mut()
+            .find(|head| head.id == id)
+            .and_then(|head| head.sheet.as_mut())
+            .map(Sheet::drop_dmabuf_buffers)
+            .unwrap_or_default();
+        if let Some(SlotMedia::Video(wp)) = self.slots.get_mut(&id).map(|s| &mut s.media) {
+            for token in pinned {
+                wp.release_direct_token(token);
+            }
+        }
+    }
+
+    /// Drains Wayland `wl_buffer.release` notifications for direct DMA-BUF surfaces and
+    /// forwards each released lease token to its owning video stream.
+    pub(super) fn drain_dmabuf_releases(&mut self) {
+        let released = self.display.drain_released_dmabuf();
+        for (head_id, token) in released {
+            if let Some(SlotMedia::Video(wp)) = self.slots.get_mut(&head_id).map(|s| &mut s.media) {
+                wp.release_direct_token(token);
+            }
+        }
+        // If the compositor asynchronously rejected direct dmabuf import, release pinned
+        // buffers immediately (their `wl_buffer.release` will never arrive) and recover via EGL.
+        if !self.display.has_dmabuf() {
+            let failed_heads: Vec<u32> = self
+                .display
+                .heads
+                .iter()
+                .filter(|head| head.sheet.as_ref().is_some_and(Sheet::has_dmabuf_active))
+                .map(|head| head.id)
+                .collect();
+            for id in failed_heads {
+                self.drop_slot_dmabuf_only(id);
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    slot.stale = true;
+                    if let SlotMedia::Video(wp) = &mut slot.media {
+                        wp.flush_direct_to_gl();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forwards destroyed Vulkan Video `OutputRing` buffer IDs from every live video slot
+    /// to `Display::evict_dmabuf_buffer` so cached direct `wl_buffer`s never pin zombie BOs.
+    pub(super) fn drain_evicted_dmabuf_ids(&mut self) {
+        let mut evicted = Vec::new();
+        for slot in self.slots.values_mut() {
+            if let SlotMedia::Video(wp) = &mut slot.media {
+                evicted.extend(wp.take_evicted_dmabuf_ids());
+            }
+        }
+        for buffer_id in evicted {
+            self.display.evict_dmabuf_buffer(buffer_id);
+        }
+    }
+
+    /// Destroys all cached direct `zwp_linux_dmabuf_v1` buffers on output `id` and returns
+    /// every still-pinned lease token to its video stream before media detach or VRAM trim.
+    pub(super) fn release_slot_dmabuf(&mut self, id: u32) {
+        self.drain_dmabuf_releases();
+        self.drop_slot_dmabuf_only(id);
+    }
+
     /// Gives new outputs a surface and what they showed last, and lets go of unplugged ones.
     fn follow_outputs(&mut self) {
         let now = Instant::now();
@@ -622,6 +708,7 @@ impl Daemon {
             .map(|head| head.id)
             .collect();
         for id in gone {
+            self.release_slot_dmabuf(id);
             self.backend.invalidate_surface(id);
             self.detach_shared_shm_head(id);
             self.detach_slot_media(id);
@@ -873,6 +960,7 @@ impl Daemon {
             slot.arriving = None;
             slot.retiring = None;
             if std::mem::take(&mut slot.linger) && slot.media.is_none() {
+                self.release_slot_dmabuf(id);
                 self.backend.invalidate_surface(id);
                 if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
                     head.sheet = None;
@@ -925,6 +1013,7 @@ impl Daemon {
         if now.duration_since(self.last_upkeep) >= Duration::from_secs(1) {
             self.last_upkeep = now;
             self.backend.drain_video_events();
+            self.drain_evicted_dmabuf_ids();
             self.optimising = self.backend.optimise_videos();
             self.plugins.upkeep();
             for device in &mut self.devices {
@@ -935,19 +1024,29 @@ impl Daemon {
                 self.release_at = None;
             }
             // A wallpaper that gave up (a video that cannot be played) is reported and drops any stuck ghost.
+            let mut retired_ghosts: Vec<fade::Ghost> = Vec::new();
             for slot in self.slots.values_mut() {
-                if slot.ghost.as_ref().is_some_and(|g| g.expired(now)) {
-                    slot.ghost = None;
+                if slot.ghost.as_ref().is_some_and(|g| g.expired(now))
+                    && let Some(ghost) = slot.ghost.take()
+                {
+                    slot.renew_swapchain = true;
+                    retired_ghosts.push(ghost);
                 }
                 if let SlotMedia::Video(w) = &slot.media
                     && let Some(why) = w.failure()
                 {
-                    slot.ghost = None;
+                    if let Some(ghost) = slot.ghost.take() {
+                        retired_ghosts.push(ghost);
+                    }
                     if slot.error.is_none() {
                         slot.error = Some(why.to_owned());
                         log::error!("{why}");
                     }
                 }
+            }
+            let trim_ghost_pool = self.shared_scenes.is_empty();
+            for ghost in retired_ghosts {
+                Self::retire_ghost_surfaceless(&mut self.backend, Some(ghost), trim_ghost_pool);
             }
             // A device's page is written for snapshots only while they are asked for.
             for slot in self.slots.values_mut() {

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::Fill;
-use crate::gpu::{Blend, Depth, Gl, MemoryClass, Target, Texture, TextureFormat};
+use crate::gpu::{Blend, Depth, DmaBufDesc, Gl, MemoryClass, Target, Texture, TextureFormat};
 
 use super::mpv::{self, Api};
 use super::tape;
@@ -29,6 +29,25 @@ const MPV_GPU_HWDEC_INTEROP: &str = "no";
 /// Why a video does not play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoError(pub String);
+
+/// A zero-copy Vulkan Video DMA-BUF frame handed directly to Wayland
+/// (`zwp_linux_dmabuf_v1`) without importing into OpenGL or touching EGL swapchains.
+///
+/// `desc.buffer_id` is stable per underlying `OutputRing` buffer (suitable as a
+/// `wl_buffer` cache key), while `token` is a per-frame lease that must be passed to
+/// [`VideoStream::release_direct_token`] (or [`VideoInstance::release_direct_token`])
+/// once the compositor releases the buffer or attachment is skipped.
+pub struct DirectDmaBuf {
+    /// DMA-BUF dimensions, DRM FourCC, DRM format modifier, monotonic `buffer_id`,
+    /// and plane descriptors whose `fd`s borrow from [`fds`](Self::fds).
+    pub desc: DmaBufDesc,
+    /// Owned DMA-BUF file descriptors backing `desc.planes[..desc.plane_count]`.
+    pub fds: Vec<OwnedFd>,
+    /// Per-frame output-ring lease token to pass to `release_direct_token(token)`.
+    pub token: u64,
+    /// Native video display dimensions `(width, height)` before `max_width` capping.
+    pub native_size: (u32, u32),
+}
 
 impl std::fmt::Display for VideoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1822,10 +1841,131 @@ impl VideoStream {
         }
     }
 
+    /// Whether this stream is backed by an active Vulkan Video decoder capable of
+    /// zero-GL direct `zwp_linux_dmabuf_v1` presentation.
+    pub fn has_vulkan_dmabuf(&self) -> bool {
+        #[cfg(feature = "vulkan-video")]
+        {
+            matches!(&self.backend, StreamBackend::Vulkan(vk) if !vk.ended())
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            false
+        }
+    }
+
+    /// Polls the Vulkan Video worker for a newer zero-copy DMA-BUF frame (or borrows the
+    /// current frame on `force_redraw` or multi-monitor fanout) WITHOUT importing into
+    /// OpenGL's `DmaBufTextureCache`.
+    ///
+    /// Each returned [`DirectDmaBuf`] increments the active direct refcount on its
+    /// `token`; the caller must pair every `Some(buf)` with [`release_direct_token`](Self::release_direct_token).
+    /// Returns `None` if non-Vulkan, no frame is ready yet, or Vulkan fell back to software.
+    pub fn poll_direct_dmabuf(&mut self, force_redraw: bool) -> Option<DirectDmaBuf> {
+        self.poll_direct_dmabuf_inner(force_redraw, None)
+    }
+
+    pub(crate) fn poll_direct_dmabuf_for_instance(
+        &mut self,
+        force_redraw: bool,
+        seen: u64,
+    ) -> Option<DirectDmaBuf> {
+        self.poll_direct_dmabuf_inner(force_redraw, Some(seen))
+    }
+
+    fn poll_direct_dmabuf_inner(&mut self, force_redraw: bool, seen: Option<u64>) -> Option<DirectDmaBuf> {
+        #[cfg(feature = "vulkan-video")]
+        {
+            let StreamBackend::Vulkan(vk) = &mut self.backend else {
+                return None;
+            };
+            let updated = vk.poll_worker_only(force_redraw);
+            if let Some(reason) = vk.take_fallback_reason() {
+                let _ = self.fallback_vulkan_to_mpv(&reason);
+                return None;
+            }
+            if updated {
+                self.serial += 1;
+            }
+            if let Some(prev_seen) = seen
+                && self.serial == prev_seen
+                && !force_redraw
+            {
+                return None;
+            }
+            match &mut self.backend {
+                StreamBackend::Vulkan(vk) => vk.acquire_current_direct(),
+                StreamBackend::Mpv(_) => None,
+            }
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            let _ = (force_redraw, seen);
+            None
+        }
+    }
+
+    /// Decrements the direct-presentation refcount for `token`, returning the underlying
+    /// `OutputRing` buffer to the Vulkan decode worker once no Wayland output, current
+    /// slot, or in-flight GL draw still references it.
+    pub fn release_direct_token(&mut self, token: u64) {
+        #[cfg(feature = "vulkan-video")]
+        if let StreamBackend::Vulkan(vk) = &mut self.backend {
+            vk.release_direct_token(token);
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        let _ = token;
+    }
+
+    /// Prepares a Vulkan Video stream transitioning from direct Wayland DMA-BUF
+    /// presentation back to OpenGL rendering (for `look`, `Ghost` fades, shaders, or
+    /// modifier fallback) so the next GL `draw()` seamlessly imports into `DmaBufTextureCache`.
+    pub fn flush_direct_to_gl(&mut self) {
+        #[cfg(feature = "vulkan-video")]
+        if let StreamBackend::Vulkan(vk) = &mut self.backend {
+            vk.flush_direct_to_gl();
+        }
+    }
+
+    /// Drains destroyed `OutputRing` DMA-BUF `buffer_id`s so Wayland's `DmabufBufferCache`
+    /// can promptly destroy orphaned `wl_buffer`s without pinning freed BOs in VRAM.
+    pub fn take_evicted_dmabuf_ids(&mut self) -> Vec<u64> {
+        #[cfg(feature = "vulkan-video")]
+        {
+            match &mut self.backend {
+                StreamBackend::Vulkan(vk) => vk.take_evicted_dmabuf_ids(),
+                StreamBackend::Mpv(_) => Vec::new(),
+            }
+        }
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Whether a GPU texture is currently resident for OpenGL drawing (read-only;
+    /// unlike [`texture`](Self::texture), does not mark the current frame as sampled).
+    pub fn has_gl_texture(&self) -> bool {
+        match &self.backend {
+            StreamBackend::Mpv(mpv) => mpv.texture().is_some(),
+            #[cfg(feature = "vulkan-video")]
+            StreamBackend::Vulkan(vk) => vk.has_gl_texture(),
+        }
+    }
+
+    /// Records a non-blocking `GLsync` fence after an OpenGL draw sampled this stream's
+    /// current DMA-BUF texture, ensuring the 2-slot `OutputRing` waits for GPU completion.
+    pub(crate) fn mark_gl_drawn(&mut self) {
+        #[cfg(feature = "vulkan-video")]
+        if let StreamBackend::Vulkan(vk) = &mut self.backend {
+            vk.mark_gl_drawn();
+        }
+    }
+
     /// Ensures the current frame is available as a texture on `gl` and returns it.
     pub fn ensure_gl_texture(&mut self, gl: &Gl) -> Option<&Texture> {
         #[cfg(feature = "vulkan-video")]
-        if matches!(&self.backend, StreamBackend::Vulkan(vk) if !vk.has_frame()) && self.serial > 0 {
+        if matches!(&self.backend, StreamBackend::Vulkan(vk) if !vk.has_gl_texture()) && self.serial > 0 {
             let _ = self.poll_or_redraw(true);
         }
         let serial = self.serial;

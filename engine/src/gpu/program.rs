@@ -283,7 +283,13 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         // SAFETY: the program belongs to the process's one context, current on this thread.
-        unsafe { self.gl.raw().delete_program(self.raw) };
+        unsafe {
+            let current = self.gl.raw().get_parameter_i32(glow::CURRENT_PROGRAM);
+            if current > 0 && current as u32 == self.raw.0.get() {
+                self.gl.raw().use_program(None);
+            }
+            self.gl.raw().delete_program(self.raw);
+        }
         self.gl.invalidate();
     }
 }

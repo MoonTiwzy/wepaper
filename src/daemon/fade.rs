@@ -1,5 +1,6 @@
 //! One wallpaper giving way to another: how far the change is, and the mixing.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use wepaper_engine::gpu;
@@ -17,11 +18,11 @@ void main() { color = vec4(texture(u_Frame, v_TexCoord).rgb, u_Amount); }
 /// Below this remaining share an 8-bit colour channel no longer changes.
 const CUTOFF: f32 = 1.0 - 1.0 / 512.0;
 
-/// What a monitor showed when its wallpaper changed: a GPU render target in GPU
-/// mode, or a CPU `XRGB8888`/`BGRA` pixel buffer in software mode (zero VRAM).
+/// What a monitor showed when its wallpaper changed: a shared GPU render target
+/// in GPU mode, or a CPU `XRGB8888`/`BGRA` pixel buffer in software mode (zero VRAM).
 pub enum GhostPicture {
-    /// Offscreen GPU render target.
-    Gpu(gpu::Target),
+    /// Offscreen GPU render target, shared across identical outputs switching together.
+    Gpu(Rc<gpu::Target>),
     /// Packed `XRGB8888`/`BGRA` pixels in CPU memory.
     Cpu { pixels: Vec<u8>, size: (u32, u32) },
 }
@@ -38,7 +39,7 @@ impl GhostPicture {
     /// The GPU render target when GPU-backed.
     pub fn as_gpu(&self) -> Option<&gpu::Target> {
         match self {
-            Self::Gpu(target) => Some(target),
+            Self::Gpu(target) => Some(target.as_ref()),
             Self::Cpu { .. } => None,
         }
     }
@@ -63,8 +64,8 @@ pub struct Ghost {
 }
 
 impl Ghost {
-    /// A GPU-backed ghost from a render target.
-    pub fn gpu(picture: gpu::Target, lasts: Duration) -> Self {
+    /// A GPU-backed ghost from a shared render target.
+    pub fn gpu(picture: Rc<gpu::Target>, lasts: Duration) -> Self {
         Self { picture: GhostPicture::Gpu(picture), lasts, began: None }
     }
 

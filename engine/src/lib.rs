@@ -56,6 +56,7 @@ use read::{Archive, Files};
 pub use scene::SceneActivity;
 use scene::{FrameInput, PropertyValue, SceneInstance};
 use share::Share;
+pub use video::DirectDmaBuf;
 use video::VideoInstance;
 
 /// Why a wallpaper did not load.
@@ -248,6 +249,59 @@ impl Wallpaper {
     pub fn video_size(&self) -> Option<(u32, u32)> {
         match self {
             Wallpaper::Video(video) => video.video_size(),
+            Wallpaper::Scene(_) => None,
+        }
+    }
+
+    /// Whether this wallpaper is backed by an active Vulkan Video stream supporting
+    /// zero-GL direct `zwp_linux_dmabuf_v1` presentation.
+    pub fn has_vulkan_dmabuf(&self) -> bool {
+        match self {
+            Wallpaper::Video(video) => video.has_vulkan_dmabuf(),
+            Wallpaper::Scene(_) => false,
+        }
+    }
+
+    /// Polls a Vulkan Video wallpaper for a zero-GL direct DMA-BUF frame.
+    ///
+    /// Each `Some(buf)` must be paired with [`release_direct_token`](Self::release_direct_token).
+    pub fn poll_direct_dmabuf(&mut self, force_redraw: bool) -> Option<DirectDmaBuf> {
+        match self {
+            Wallpaper::Video(video) => video.poll_direct_dmabuf(force_redraw),
+            Wallpaper::Scene(_) => None,
+        }
+    }
+
+    /// Releases a previously acquired direct DMA-BUF lease token once Wayland finishes
+    /// scanning out its `wl_buffer`.
+    pub fn release_direct_token(&mut self, token: u64) {
+        if let Wallpaper::Video(video) = self {
+            video.release_direct_token(token);
+        }
+    }
+
+    /// Transitions a Vulkan Video wallpaper from direct Wayland DMA-BUF presentation back
+    /// to OpenGL rendering so the next [`draw`](Self::draw) imports cleanly into GL.
+    pub fn flush_direct_to_gl(&mut self) {
+        if let Wallpaper::Video(video) = self {
+            video.flush_direct_to_gl();
+        }
+    }
+
+    /// Drains destroyed Vulkan `OutputRing` DMA-BUF `buffer_id`s so Wayland's
+    /// `DmabufBufferCache` can promptly destroy orphaned `wl_buffer`s.
+    pub fn take_evicted_dmabuf_ids(&mut self) -> Vec<u64> {
+        match self {
+            Wallpaper::Video(video) => video.take_evicted_dmabuf_ids(),
+            Wallpaper::Scene(_) => Vec::new(),
+        }
+    }
+
+    /// Stable identity of the underlying shared video stream (`Rc::as_ptr` as `usize`)
+    /// for `Wallpaper::Video`, or `None` for scenes.
+    pub fn video_stream_id(&self) -> Option<usize> {
+        match self {
+            Wallpaper::Video(video) => Some(Rc::as_ptr(video.stream()) as usize),
             Wallpaper::Scene(_) => None,
         }
     }

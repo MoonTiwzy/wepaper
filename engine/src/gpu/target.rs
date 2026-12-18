@@ -391,8 +391,8 @@ pub struct TargetPool {
 /// A returned target nobody asked for in this many frames is freed.
 const KEEP_FRAMES: u64 = 30;
 
-/// Maximum idle video memory kept warm in the pool between frames (64 MiB).
-const MAX_IDLE_BYTES: u64 = 64 << 20;
+/// Maximum idle video memory kept warm in the pool between frames (32 MiB).
+const MAX_IDLE_BYTES: u64 = 32 << 20;
 
 impl TargetPool {
     /// An empty pool.

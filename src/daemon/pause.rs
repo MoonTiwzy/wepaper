@@ -20,6 +20,19 @@ const PAUSE_TIER3_DELAY: Duration = Duration::from_secs(3);
 /// Maximum width of a frozen `wl_shm` pause snapshot on GPU outputs.
 const PAUSE_SNAPSHOT_MAX_WIDTH: u32 = 1280;
 
+/// Whether every slot sharing `target_stream_id` is paused at Tier 3, making it safe to
+/// tear down the shared underlying `VideoStream` without pulling memory out from under
+/// another monitor still showing a Tier-1/Tier-2 direct DMA-BUF frame.
+fn shared_video_all_tier3(
+    target_stream_id: usize,
+    slots: impl IntoIterator<Item = (Option<usize>, bool, u8)>,
+) -> bool {
+    slots
+        .into_iter()
+        .filter(|(stream_id, _, _)| *stream_id == Some(target_stream_id))
+        .all(|(_, paused, tier)| paused && tier >= 3)
+}
+
 /// Computes downscaled even snapshot dimensions for GPU Tier-2 pause reclamation.
 fn pause_snapshot_size(base: (u32, u32)) -> (u32, u32) {
     if base.0 <= PAUSE_SNAPSHOT_MAX_WIDTH {
@@ -125,8 +138,23 @@ impl Daemon {
             }
             any_tier3_evicted |= self.try_evict_slot_tier3(id);
         }
-        if any_tier3_evicted {
-            self.backend.trim_paused();
+        let any_paused_video_pre_tier3 = self
+            .slots
+            .values()
+            .any(|s| s.paused && s.pause_tier < 3 && matches!(s.media, SlotMedia::Video(_)));
+        if any_tier3_evicted || (self.deferred_pause_trim && !any_paused_video_pre_tier3) {
+            self.drain_dmabuf_releases();
+            if any_paused_video_pre_tier3 {
+                // Another monitor's video is still paused pre-Tier-3 (may hold a live direct DMA-BUF):
+                // eligible streams already trimmed in `try_evict_slot_tier3`, so only trim idle GL
+                // targets/caches and defer global `VideoHub::trim_paused()` for embedded scene videos.
+                self.deferred_pause_trim = true;
+                self.backend.trim();
+                self.backend.finish_gl();
+            } else {
+                self.deferred_pause_trim = false;
+                self.backend.trim_paused();
+            }
             // SAFETY: returns free allocator arenas to the OS; no live pointers invalidated.
             unsafe { libc::malloc_trim(0) };
         }
@@ -198,7 +226,12 @@ impl Daemon {
         if sheet.has_single_pixel_pause() {
             return true;
         }
-        if sheet.egl.is_none() && sheet.shm.is_none() && !sheet.shm_shared && !sheet.has_snapshot_pause() {
+        if sheet.egl.is_none()
+            && sheet.shm.is_none()
+            && !sheet.shm_shared
+            && !sheet.has_dmabuf_active()
+            && !sheet.has_snapshot_pause()
+        {
             return false;
         }
         let rgba = match self.active_renderer {
@@ -267,7 +300,8 @@ impl Daemon {
 
         match self.active_renderer {
             Renderer::Gpu => {
-                if sheet.egl.is_none() {
+                let was_dmabuf = sheet.has_dmabuf_active();
+                if sheet.egl.is_none() && !was_dmabuf {
                     return;
                 }
                 let snap_size =
@@ -305,17 +339,22 @@ impl Daemon {
                             true,
                         )
                     }),
-                    SlotMedia::Video(wallpaper) => paint_wallpaper(
-                        gl,
-                        wallpaper,
-                        look,
-                        clock,
-                        &input,
-                        Some(target.framebuffer()),
-                        snap_size,
-                        true,
-                        false,
-                    ),
+                    SlotMedia::Video(wallpaper) => {
+                        if was_dmabuf {
+                            wallpaper.flush_direct_to_gl();
+                        }
+                        paint_wallpaper(
+                            gl,
+                            wallpaper,
+                            look,
+                            clock,
+                            &input,
+                            Some(target.framebuffer()),
+                            snap_size,
+                            true,
+                            false,
+                        )
+                    }
                     SlotMedia::None => false,
                 };
                 let mut scratch_bgra = Vec::new();
@@ -400,7 +439,24 @@ impl Daemon {
                 }
                 false
             }
-            SlotMedia::Video(_) => {
+            SlotMedia::Video(wp) => {
+                let stream_id = wp.video_stream_id();
+                self.release_slot_dmabuf(id);
+                if let Some(target_sid) = stream_id {
+                    let all_tier3 = shared_video_all_tier3(
+                        target_sid,
+                        self.slots.values().map(|s| {
+                            let sid = match &s.media {
+                                SlotMedia::Video(w) => w.video_stream_id(),
+                                _ => None,
+                            };
+                            (sid, s.paused, s.pause_tier)
+                        }),
+                    );
+                    if !all_tier3 {
+                        return false;
+                    }
+                }
                 if let Some(gl) = self.backend.gl_mut() {
                     let _ = gl.make_current_surfaceless();
                 }
@@ -462,5 +518,20 @@ mod tests {
             mean_bgr0_to_u32_rgba(&split, (w, h), (w * 4) as usize),
             [25 * 0x0101_0101, 50 * 0x0101_0101, 100 * 0x0101_0101, u32::MAX]
         );
+    }
+
+    #[test]
+    fn shared_video_all_tier3_blocks_eviction_until_every_sharer_reaches_tier3() {
+        // Two monitors sharing stream 0x100: Monitor 1 at Tier 3, Monitor 2 paused at Tier 1 -> blocked.
+        assert!(!shared_video_all_tier3(0x100, [(Some(0x100), true, 3), (Some(0x100), true, 1)]));
+        // Monitor 2 still unpaused -> blocked.
+        assert!(!shared_video_all_tier3(0x100, [(Some(0x100), true, 3), (Some(0x100), false, 0)]));
+        // Monitor 2 at Tier 2 (snapshot captured, not yet Tier 3) -> blocked.
+        assert!(!shared_video_all_tier3(0x100, [(Some(0x100), true, 3), (Some(0x100), true, 2)]));
+        // Both monitors sharing stream 0x100 at Tier 3, while an unrelated stream 0x200 is active -> allowed.
+        assert!(shared_video_all_tier3(
+            0x100,
+            [(Some(0x100), true, 3), (Some(0x100), true, 3), (Some(0x200), false, 0), (None, false, 0)]
+        ));
     }
 }

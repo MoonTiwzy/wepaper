@@ -15,14 +15,35 @@ use crate::video::vk_sys as vk;
 
 use super::device::VkContext;
 
-/// Target number of DMA-BUF surfaces in steady state.
-pub const RING_TARGET: usize = 3;
+/// Target number of DMA-BUF surfaces in steady state (double-buffered for paced conversion).
+pub const RING_TARGET: usize = 2;
 /// Hard cap on simultaneously compositor-held DMA-BUF surfaces (16 max DPB reorder
 /// depth plus display/mailbox/preroll headroom; allocated lazily and trimmed to `FREE_KEEP`).
 pub const MAX_OUT: usize = 20;
-/// Maximum idle DMA-BUF surfaces retained in the FIFO ring before `trim_free`
-/// (avoids `buffer_id` / `EGLImage` churn across B-frame decode bursts).
-pub const FREE_KEEP: usize = 5;
+/// Maximum idle DMA-BUF surfaces retained in the FIFO ring before eviction
+/// (paired with pace-before-convert so steady-state live DMA-BUFs stay at `<= 2-3`).
+pub const FREE_KEEP: usize = 2;
+
+/// Pure-CPU tracker collecting destroyed DMA-BUF `buffer_id`s so OpenGL texture caches
+/// can promptly drop their imported `EGLImage`s without pinning freed `VkDeviceMemory`.
+#[derive(Debug, Default)]
+pub struct EvictedBufferTracker {
+    ids: Vec<u64>,
+}
+
+impl EvictedBufferTracker {
+    /// Record a destroyed DMA-BUF `buffer_id` (ignores `0` and duplicates).
+    pub fn record(&mut self, buffer_id: u64) {
+        if buffer_id != 0 && !self.ids.contains(&buffer_id) {
+            self.ids.push(buffer_id);
+        }
+    }
+
+    /// Drain all recorded evicted `buffer_id`s in eviction order.
+    pub fn take(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ids)
+    }
+}
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -307,6 +328,7 @@ struct OutBuf {
     view: vk::VkImageView,
     mem: vk::VkDeviceMemory,
     mem_size: vk::VkDeviceSize,
+    in_vram: bool,
     dmabuf_fd: OwnedFd,
     drm_fourcc: u32,
     modifier: u64,
@@ -331,9 +353,10 @@ impl OutBuf {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.mem_size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
         self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -342,6 +365,7 @@ struct Tier2Scratch {
     view: vk::VkImageView,
     mem: vk::VkDeviceMemory,
     mem_size: vk::VkDeviceSize,
+    in_vram: bool,
     width: u32,
     height: u32,
 }
@@ -359,9 +383,10 @@ impl Tier2Scratch {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.mem_size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
         self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -378,6 +403,7 @@ pub struct OutputRing {
     in_flight: Option<OutBuf>,
     next_token: u64,
     tier2_scratch: Option<Tier2Scratch>,
+    evicted: EvictedBufferTracker,
 }
 
 // SAFETY: `OutputRing` owns its Vulkan handles and is accessed exclusively by its owning decoder.
@@ -403,17 +429,24 @@ impl OutputRing {
             in_flight: None,
             next_token: 1,
             tier2_scratch: None,
+            evicted: EvictedBufferTracker::default(),
         }
     }
 
-    /// Total `VkDeviceMemory` bytes currently held by this output ring
+    /// Total `DEVICE_LOCAL` `VkDeviceMemory` bytes currently held by this output ring
     /// (free, held, and in-flight DMA-BUF surfaces plus any Tier-2 scratch image).
     pub fn vram_bytes(&self) -> u64 {
-        let free_bytes: u64 = self.free.iter().map(|b| b.mem_size).sum();
-        let held_bytes: u64 = self.held.iter().map(|b| b.mem_size).sum();
-        let inflight_bytes: u64 = self.in_flight.as_ref().map_or(0, |b| b.mem_size);
-        let scratch_bytes: u64 = self.tier2_scratch.as_ref().map_or(0, |s| s.mem_size);
+        let free_bytes: u64 = self.free.iter().filter(|b| b.in_vram).map(|b| b.mem_size).sum();
+        let held_bytes: u64 = self.held.iter().filter(|b| b.in_vram).map(|b| b.mem_size).sum();
+        let inflight_bytes: u64 = self.in_flight.as_ref().filter(|b| b.in_vram).map_or(0, |b| b.mem_size);
+        let scratch_bytes: u64 = self.tier2_scratch.as_ref().filter(|s| s.in_vram).map_or(0, |s| s.mem_size);
         free_bytes.saturating_add(held_bytes).saturating_add(inflight_bytes).saturating_add(scratch_bytes)
+    }
+
+    /// Drain all DMA-BUF `buffer_id`s destroyed by this ring since the last call so callers
+    /// can evict matching OpenGL `EGLImage` / texture cache entries promptly.
+    pub fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        self.evicted.take()
     }
 
     /// Acquire a DMA-BUF compute target `(width, height)` from the FIFO ring (or allocate a new one).
@@ -464,8 +497,7 @@ impl OutputRing {
             let sc = match self.ensure_tier2_scratch(width, height) {
                 Ok(s) => s,
                 Err(e) => {
-                    let mut b = buf;
-                    b.destroy(&self.ctx);
+                    destroy_out_buf(&self.ctx, &mut self.evicted, buf);
                     return Err(DmaBufAcquireErr::Fatal(e));
                 }
             };
@@ -478,8 +510,8 @@ impl OutputRing {
             }
         };
 
-        if let Some(mut prev) = self.in_flight.replace(buf) {
-            prev.destroy(&self.ctx);
+        if let Some(prev) = self.in_flight.replace(buf) {
+            destroy_out_buf(&self.ctx, &mut self.evicted, prev);
         }
         Ok(target)
     }
@@ -520,7 +552,7 @@ impl OutputRing {
                 buf.token = 0;
                 self.free.push_back(buf);
             } else {
-                buf.destroy(&self.ctx);
+                destroy_out_buf(&self.ctx, &mut self.evicted, buf);
             }
         }
     }
@@ -539,7 +571,7 @@ impl OutputRing {
         if (buf.width, buf.height) == self.ring_size && self.free.len() < FREE_KEEP {
             self.free.push_back(buf);
         } else {
-            buf.destroy(&self.ctx);
+            destroy_out_buf(&self.ctx, &mut self.evicted, buf);
         }
     }
 
@@ -555,11 +587,11 @@ impl OutputRing {
     /// Full teardown: destroy all free, in-flight, and held surfaces.
     pub fn teardown_all(&mut self) {
         self.trim_free();
-        if let Some(mut inflight) = self.in_flight.take() {
-            inflight.destroy(&self.ctx);
+        if let Some(inflight) = self.in_flight.take() {
+            destroy_out_buf(&self.ctx, &mut self.evicted, inflight);
         }
-        for mut b in self.held.drain(..) {
-            b.destroy(&self.ctx);
+        for b in self.held.drain(..) {
+            destroy_out_buf(&self.ctx, &mut self.evicted, b);
         }
         self.plan = None;
         self.plan_size = (0, 0);
@@ -567,8 +599,8 @@ impl OutputRing {
     }
 
     fn clear_free_dmabufs(&mut self) {
-        while let Some(mut b) = self.free.pop_front() {
-            b.destroy(&self.ctx);
+        while let Some(b) = self.free.pop_front() {
+            destroy_out_buf(&self.ctx, &mut self.evicted, b);
         }
     }
 
@@ -589,6 +621,11 @@ impl Drop for OutputRing {
         self.ctx.wait_compute_queue_idle();
         self.teardown_all();
     }
+}
+
+fn destroy_out_buf(ctx: &VkContext, evicted: &mut EvictedBufferTracker, mut buf: OutBuf) {
+    evicted.record(buf.buffer_id);
+    buf.destroy(ctx);
 }
 
 fn query_dmabuf_plan(
@@ -905,6 +942,8 @@ fn alloc_out_buf(
         return Err("no memory type for DMA-BUF output image".to_owned());
     };
 
+    let in_vram = ctx.is_memory_device_local(mem_type);
+
     let export_ai = vk::VkExportMemoryAllocateInfo {
         handle_types: vk::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
         ..Default::default()
@@ -935,7 +974,7 @@ fn alloc_out_buf(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkBindImageMemory (dmabuf): {}", vk::vk_result_name(e)));
     }
 
@@ -943,7 +982,7 @@ fn alloc_out_buf(
         let Some(get_mod) = ctx.dev_fn.get_image_drm_format_modifier_properties_ext else {
             // SAFETY: cleanup on missing extension entry point.
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err("missing vkGetImageDrmFormatModifierPropertiesEXT".to_owned());
         };
         let mut mp = vk::VkImageDrmFormatModifierPropertiesEXT::default();
@@ -952,7 +991,7 @@ fn alloc_out_buf(
         if let Err(e) = vk::vk_ok(r) {
             // SAFETY: cleanup on failure.
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err(format!("vkGetImageDrmFormatModifierPropertiesEXT: {}", vk::vk_result_name(e)));
         }
         mp.drm_format_modifier
@@ -989,13 +1028,13 @@ fn alloc_out_buf(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkGetMemoryFdKHR: {}", vk::vk_result_name(e)));
     }
     if raw_fd < 0 {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err("vkGetMemoryFdKHR returned negative fd".to_owned());
     }
     // SAFETY: `raw_fd` is a brand-new owned DMA-BUF file descriptor returned by Vulkan.
@@ -1022,7 +1061,7 @@ fn alloc_out_buf(
         if let Err(e) = vk::vk_ok(r) {
             // SAFETY: cleanup on failure (`dmabuf_fd` drops automatically).
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err(format!("vkCreateImageView (dmabuf): {}", vk::vk_result_name(e)));
         }
     }
@@ -1032,6 +1071,7 @@ fn alloc_out_buf(
         view,
         mem,
         mem_size: size,
+        in_vram,
         dmabuf_fd,
         drm_fourcc: plan.drm_fourcc,
         modifier,
@@ -1074,6 +1114,7 @@ fn alloc_tier2_scratch(ctx: &VkContext, width: u32, height: u32) -> Result<Tier2
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
         return Err("no memory type for rgba8 scratch image".to_owned());
     };
+    let in_vram = ctx.is_memory_device_local(mem_type);
     let ai =
         vk::VkMemoryAllocateInfo { allocation_size: size, memory_type_index: mem_type, ..Default::default() };
     let mem = match ctx.alloc_memory(&ai) {
@@ -1089,7 +1130,7 @@ fn alloc_tier2_scratch(ctx: &VkContext, width: u32, height: u32) -> Result<Tier2
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkBindImageMemory (rgba8 scratch): {}", vk::vk_result_name(e)));
     }
     let view_ci = vk::VkImageViewCreateInfo {
@@ -1111,10 +1152,10 @@ fn alloc_tier2_scratch(ctx: &VkContext, width: u32, height: u32) -> Result<Tier2
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkCreateImageView (rgba8 scratch): {}", vk::vk_result_name(e)));
     }
-    Ok(Tier2Scratch { image, view, mem, mem_size: size, width, height })
+    Ok(Tier2Scratch { image, view, mem, mem_size: size, in_vram, width, height })
 }
 
 #[cfg(test)]
@@ -1236,7 +1277,22 @@ mod tests {
     #[test]
     fn ring_capacity_covers_max_dpb_reorder_burst() {
         const { assert!(MAX_OUT == 20) };
+        const { assert!(RING_TARGET == 2) };
+        const { assert!(FREE_KEEP == 2) };
         const { assert!(MAX_OUT >= 16 + RING_TARGET) };
         const { assert!(FREE_KEEP <= MAX_OUT) };
+    }
+
+    #[test]
+    fn evicted_buffer_tracker_deduplicates_skips_zero_and_drains() {
+        let mut tracker = EvictedBufferTracker::default();
+        tracker.record(0);
+        tracker.record(11);
+        tracker.record(22);
+        tracker.record(11);
+        assert_eq!(tracker.take(), vec![11, 22]);
+        assert!(tracker.take().is_empty());
+        tracker.record(33);
+        assert_eq!(tracker.take(), vec![33]);
     }
 }

@@ -6,6 +6,7 @@ use crate::math::Mat4;
 use crate::{Engine, Fill};
 
 use super::hub::SharedVideo;
+use super::stream::DirectDmaBuf;
 
 /// A holder's place on a shared stream, given up when dropped.
 pub(crate) struct VideoHold {
@@ -165,6 +166,42 @@ impl VideoInstance {
         self.hold.stream.borrow().has_fresh_frame()
     }
 
+    /// Whether the underlying stream is backed by an active Vulkan Video decoder
+    /// supporting zero-GL direct `zwp_linux_dmabuf_v1` presentation.
+    pub fn has_vulkan_dmabuf(&self) -> bool {
+        self.hold.stream.borrow().has_vulkan_dmabuf()
+    }
+
+    /// Polls the Vulkan Video stream for a direct DMA-BUF frame without touching OpenGL.
+    ///
+    /// Returns `None` when no newer frame arrived (unless `force_redraw` is `true`),
+    /// when non-Vulkan, or on fallback to software decode. Each `Some(buf)` must be paired
+    /// with [`release_direct_token`](Self::release_direct_token).
+    pub fn poll_direct_dmabuf(&mut self, force_redraw: bool) -> Option<DirectDmaBuf> {
+        let mut stream = self.hold.stream.borrow_mut();
+        let dmabuf = stream.poll_direct_dmabuf_for_instance(force_redraw, self.seen)?;
+        self.seen = stream.serial();
+        Some(dmabuf)
+    }
+
+    /// Releases a previously acquired direct DMA-BUF lease token once the Wayland
+    /// compositor finishes with its `wl_buffer` (or if presentation is skipped).
+    pub fn release_direct_token(&mut self, token: u64) {
+        self.hold.stream.borrow_mut().release_direct_token(token);
+    }
+
+    /// Transitions this video wallpaper from direct Wayland DMA-BUF presentation back to
+    /// OpenGL rendering so the next [`draw`](Self::draw) renders seamlessly via GL.
+    pub fn flush_direct_to_gl(&mut self) {
+        self.hold.stream.borrow_mut().flush_direct_to_gl();
+        self.seen = 0;
+    }
+
+    /// Drains destroyed Vulkan `OutputRing` DMA-BUF `buffer_id`s for Wayland `wl_buffer` cache eviction.
+    pub fn take_evicted_dmabuf_ids(&mut self) -> Vec<u64> {
+        self.hold.stream.borrow_mut().take_evicted_dmabuf_ids()
+    }
+
     /// Polls a software video stream and reports whether this instance has a frame to
     /// present (a newer frame than last seen, or `force` with a frame ready).
     pub fn poll_cpu(&mut self, force: bool) -> bool {
@@ -215,14 +252,14 @@ impl VideoInstance {
             stream.poll_or_redraw(force || missing);
             stream.ensure_gl_texture(&engine.gl);
         } else {
-            let missing = stream.serial() > 0 && stream.texture().is_none();
+            let missing = stream.serial() > 0 && !stream.has_gl_texture();
             stream.poll_or_redraw(force || missing);
         }
         let serial = stream.serial();
-        let (Some(texture), Some(video)) = (stream.texture(), stream.size()) else { return false };
         if serial == self.seen && !force {
             return false;
         }
+        let (Some(texture), Some(video)) = (stream.texture(), stream.size()) else { return false };
         self.seen = serial;
         if self.quad.as_ref().is_none_or(|quad| {
             (quad.video, quad.output, quad.fill, quad.frame) != (video, size, self.fill, self.frame)
@@ -267,6 +304,7 @@ impl VideoInstance {
         if let Some(Quad { mesh, .. }) = &self.quad {
             mesh.draw();
         }
+        stream.mark_gl_drawn();
         true
     }
 }
