@@ -47,9 +47,9 @@ nothing else holding the driver's libraries in memory, so the renderer pays for 
 full: the worst case. On a desktop where other programs have them loaded, the first row
 read 31. The column "its own" does not move.
 
-Video scenes and video wallpapers decode on the CPU by default, at the monitor's size: that is
-where their CPU goes, and it is what keeps their video memory small. `video_hardware` moves
-the decoding to the GPU.
+Video scenes and video wallpapers decode on the GPU via Vulkan Video by default (with
+zero-copy DMA-BUF import and automatic fallback to CPU). Set `video_hardware` to `false` to
+decode video on the CPU instead.
 
 ## More outputs
 

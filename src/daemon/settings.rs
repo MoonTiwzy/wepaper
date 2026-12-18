@@ -102,7 +102,7 @@ impl Default for Settings {
             layer: Layer::Background,
             passthrough: false,
             audio_response: true,
-            video_hardware: false,
+            video_hardware: true,
             video_max_width: 0,
             texture_max_side: 0,
             transition: 0.5,
@@ -449,7 +449,7 @@ mod tests {
             (settings.fps, settings.volume, settings.mute, settings.fill, settings.layer),
             (0, 100.0, true, Fill::Cover, Layer::Background)
         );
-        assert!(!settings.passthrough && !settings.video_hardware);
+        assert!(!settings.passthrough && settings.video_hardware);
         assert_eq!(settings.renderer, Renderer::Gpu);
         assert_eq!(settings.render_scale, 1.0);
         assert!(settings.pause_vram && settings.compress_textures && settings.cpu_threads == 0);

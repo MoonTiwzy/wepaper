@@ -15,7 +15,7 @@ allowed. There need not be one: every setting has a default.
 | `layer` | `"background"` | The layer-shell layer of the surfaces. `bottom` is for desktops whose own wallpaper would otherwise cover it. |
 | `passthrough` | `false` | The pointer goes through the wallpaper to what is under it. Off, the wallpaper gets the pointer (parallax, scripts that follow the cursor). |
 | `audio_response` | `true` | Wallpapers that react to sound hear what the system plays. The system's sound is recorded only while a visible wallpaper actually reads the spectrum. |
-| `video_hardware` | `false` | Decode video on the GPU. It takes less CPU and a few hundred megabytes more video memory; the default is the other way round. |
+| `video_hardware` | `true` | Decode video on the GPU via Vulkan Video (zero-copy DMA-BUF, no CUDA; falls back to CPU when unavailable). |
 | `video_max_width` | `0` | Video frames are kept no wider than this, and wider videos get a re-encoded copy. `0` means the widest output. |
 | `texture_max_side` | `0` | Textures larger than this on a side are loaded from a smaller level. `0` is no limit. A way to trade sharpness for video memory on a small GPU. |
 | `transition` | `0.5` | Seconds a wallpaper takes to give way to the next: the old one fades into the new, on monitors and on devices. What was shown stays until the new wallpaper has its first frame, so there is no empty moment between the two. `0` changes at once. |
