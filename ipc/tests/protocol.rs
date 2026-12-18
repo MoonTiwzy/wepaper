@@ -21,7 +21,8 @@ fn every_request_round_trips() {
         Request::Show { wallpaper: "/walls/a b".into(), output: None, properties: None },
         Request::Show { wallpaper: "/walls/a b".into(), output: None, properties: Some(vec![]) },
         Request::Hide { output: None },
-        Request::Pause { output: Some("HDMI-A-1".into()) },
+        Request::Pause { output: Some("HDMI-A-1".into()), covered: false },
+        Request::Pause { output: Some("DP-1".into()), covered: true },
         Request::Resume { output: None },
         Request::Snapshot {
             output: Some("DP-1".into()),
@@ -113,8 +114,25 @@ fn conveniences_of_the_wire_format() {
     assert_eq!(Request::parse(&obj! { "cmd" => "status" }), Ok(Request::Get { path: String::new() }));
     assert_eq!(
         Request::parse(&obj! { "cmd" => "pause", "output" => "*" }),
-        Ok(Request::Pause { output: None })
+        Ok(Request::Pause { output: None, covered: false })
     );
+    assert_eq!(
+        Request::Pause { output: None, covered: false }.to_value().to_json(),
+        r#"{"cmd":"pause","output":null}"#
+    );
+    assert_eq!(
+        Request::Pause { output: Some("DP-1".into()), covered: true }.to_value().to_json(),
+        r#"{"cmd":"pause","output":"DP-1","covered":true}"#
+    );
+    assert_eq!(
+        Request::parse(&obj! { "cmd" => "pause", "covered" => false }),
+        Ok(Request::Pause { output: None, covered: false })
+    );
+    assert_eq!(
+        Request::parse(&obj! { "cmd" => "pause", "covered" => true }),
+        Ok(Request::Pause { output: None, covered: true })
+    );
+    assert!(Request::parse(&obj! { "cmd" => "pause", "covered" => "yes" }).unwrap_err().contains("covered"));
     assert_eq!(split_path("/outputs//DP-1/paused/"), ["outputs", "DP-1", "paused"]);
     assert!(split_path("").is_empty());
     assert_eq!(ok(Value::from(60)).to_json(), r#"{"ok":true,"value":60}"#);

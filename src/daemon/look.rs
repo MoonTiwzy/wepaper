@@ -48,13 +48,68 @@ impl Default for Look {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn mirror_row_4_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let ptr = row.as_mut_ptr();
+    let mut left = 0usize;
+    let mut right = row.len();
+    while left + 32 <= right.saturating_sub(32) {
+        let r_at = right - 32;
+        // SAFETY: `left + 32 <= r_at` and `right <= row.len()`, so the two 32-byte blocks
+        // are disjoint and strictly inside `row`.
+        unsafe {
+            let a = _mm256_loadu_si256(ptr.add(left).cast::<__m256i>());
+            let b = _mm256_loadu_si256(ptr.add(r_at).cast::<__m256i>());
+            _mm256_storeu_si256(ptr.add(left).cast::<__m256i>(), _mm256_permutevar8x32_epi32(b, rev));
+            _mm256_storeu_si256(ptr.add(r_at).cast::<__m256i>(), _mm256_permutevar8x32_epi32(a, rev));
+        }
+        left += 32;
+        right = r_at;
+    }
+    if left < right {
+        row[left..right].as_chunks_mut::<4>().0.reverse();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mirror_rows_avx2(rgba: &mut [u8], row_bytes: usize) {
+    for row in rgba.chunks_exact_mut(row_bytes) {
+        // SAFETY: caller guaranteed AVX2 support.
+        unsafe { mirror_row_4_avx2(row) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mirror_rows_strided_4_avx2(buf: &mut [u8], stride: usize, row_bytes: usize, height: usize) {
+    for y in 0..height {
+        let at = y * stride;
+        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+        // SAFETY: caller guaranteed AVX2 support.
+        unsafe { mirror_row_4_avx2(row) };
+    }
+}
+
 /// Mirrors an RGBA/BGRA picture `width` pixels wide left to right, in place: what
 /// the look's pass does to a mirrored output's frame, for a snapshot, which has no pass.
 pub fn mirror_rows(rgba: &mut [u8], width: usize) {
     if width <= 1 {
         return;
     }
-    for row in rgba.chunks_exact_mut(width * 4) {
+    let row_bytes = width * 4;
+    #[cfg(target_arch = "x86_64")]
+    if width >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { mirror_rows_avx2(rgba, row_bytes) };
+        return;
+    }
+    for row in rgba.chunks_exact_mut(row_bytes) {
         row.as_chunks_mut::<4>().0.reverse();
     }
 }
@@ -62,6 +117,12 @@ pub fn mirror_rows(rgba: &mut [u8], width: usize) {
 fn mirror_rows_strided_4(buf: &mut [u8], stride: usize, width: usize, height: usize) {
     let row_bytes = width.saturating_mul(4);
     if width <= 1 || stride < row_bytes {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if width >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { mirror_rows_strided_4_avx2(buf, stride, row_bytes, height) };
         return;
     }
     for y in 0..height {
@@ -115,6 +176,210 @@ fn color_matrix(look: &Look) -> ([[i32; 3]; 3], i32) {
     (m, bias)
 }
 
+fn apply_matrix_bgra_scalar(
+    buf: &mut [u8],
+    stride: usize,
+    row_bytes: usize,
+    h: usize,
+    m: &[[i32; 3]; 3],
+    bias: i32,
+) {
+    for y in 0..h {
+        let at = y * stride;
+        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+        apply_matrix_bgra_row_scalar(row, m, bias);
+    }
+}
+
+#[inline]
+fn apply_matrix_bgra_row_scalar(row: &mut [u8], m: &[[i32; 3]; 3], bias: i32) {
+    for px in row.as_chunks_mut::<4>().0 {
+        let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        px[0] = b_out;
+        px[1] = g_out;
+        px[2] = r_out;
+    }
+}
+
+/// Applies the Q12 3x3 colour matrix to strided `BGRA` rows, 8 pixels per AVX2 iteration,
+/// bit-exact with [`apply_matrix_bgra_row_scalar`], preserving byte 3 (`A`/`X`).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_matrix_bgra_avx2(
+    buf: &mut [u8],
+    stride: usize,
+    row_bytes: usize,
+    h: usize,
+    m: &[[i32; 3]; 3],
+    bias: i32,
+) {
+    use std::arch::x86_64::*;
+
+    let m00 = _mm256_set1_epi32(m[0][0]);
+    let m01 = _mm256_set1_epi32(m[0][1]);
+    let m02 = _mm256_set1_epi32(m[0][2]);
+    let m10 = _mm256_set1_epi32(m[1][0]);
+    let m11 = _mm256_set1_epi32(m[1][1]);
+    let m12 = _mm256_set1_epi32(m[1][2]);
+    let m20 = _mm256_set1_epi32(m[2][0]);
+    let m21 = _mm256_set1_epi32(m[2][1]);
+    let m22 = _mm256_set1_epi32(m[2][2]);
+    let v_bias = _mm256_set1_epi32(bias);
+    let mask_ff = _mm256_set1_epi32(0xFF);
+    let mask_a = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let zero = _mm256_setzero_si256();
+    let chunks = row_bytes / 32;
+    let done = chunks * 32;
+
+    for y in 0..h {
+        let at = y * stride;
+        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+        let mut ptr = row.as_mut_ptr();
+        for _ in 0..chunks {
+            // SAFETY: `chunks * 32 <= row_bytes == row.len()`; unaligned 32-byte access stays in bounds.
+            unsafe {
+                let v = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let b = _mm256_and_si256(v, mask_ff);
+                let g = _mm256_and_si256(_mm256_srli_epi32::<8>(v), mask_ff);
+                let r = _mm256_and_si256(_mm256_srli_epi32::<16>(v), mask_ff);
+                let a = _mm256_and_si256(v, mask_a);
+
+                let r_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m00, r), _mm256_mullo_epi32(m01, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m02, b), v_bias),
+                );
+                let g_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m10, r), _mm256_mullo_epi32(m11, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m12, b), v_bias),
+                );
+                let b_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m20, r), _mm256_mullo_epi32(m21, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m22, b), v_bias),
+                );
+
+                let r_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(r_acc), zero), mask_ff);
+                let g_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(g_acc), zero), mask_ff);
+                let b_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(b_acc), zero), mask_ff);
+
+                let out = _mm256_or_si256(
+                    _mm256_or_si256(b_out, _mm256_slli_epi32::<8>(g_out)),
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(r_out), a),
+                );
+                _mm256_storeu_si256(ptr.cast::<__m256i>(), out);
+                ptr = ptr.add(32);
+            }
+        }
+        if done < row_bytes {
+            apply_matrix_bgra_row_scalar(&mut row[done..], m, bias);
+        }
+    }
+}
+
+#[inline]
+fn apply_matrix_rgb_scalar(buf: &mut [u8], m: &[[i32; 3]; 3], bias: i32) {
+    for px in buf.as_chunks_mut::<3>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        px[0] = r_out;
+        px[1] = g_out;
+        px[2] = b_out;
+    }
+}
+
+/// Applies the Q12 3x3 colour matrix strictly in place to tightly packed `RGB` pixels,
+/// 8 pixels (24 bytes) per AVX2 iteration with zero over-read or over-write,
+/// bit-exact with [`apply_matrix_rgb_scalar`].
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_matrix_rgb_avx2(buf: &mut [u8], m: &[[i32; 3]; 3], bias: i32) {
+    use std::arch::x86_64::*;
+
+    let chunks = buf.len() / 24;
+    if chunks > 0 {
+        let m00 = _mm256_set1_epi32(m[0][0]);
+        let m01 = _mm256_set1_epi32(m[0][1]);
+        let m02 = _mm256_set1_epi32(m[0][2]);
+        let m10 = _mm256_set1_epi32(m[1][0]);
+        let m11 = _mm256_set1_epi32(m[1][1]);
+        let m12 = _mm256_set1_epi32(m[1][2]);
+        let m20 = _mm256_set1_epi32(m[2][0]);
+        let m21 = _mm256_set1_epi32(m[2][1]);
+        let m22 = _mm256_set1_epi32(m[2][2]);
+        let v_bias = _mm256_set1_epi32(bias);
+        let mask_ff = _mm256_set1_epi32(0xFF);
+        let zero = _mm256_setzero_si256();
+        // Lane 0 holds bytes [0..16] (px 0..3 at 0..12); lane 1 holds bytes [8..24] (px 4..7 at 4..16).
+        #[rustfmt::skip]
+        let unpack_shuf = _mm256_setr_epi8(
+            0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+            4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1,
+        );
+        #[rustfmt::skip]
+        let pack_shuf = _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        );
+        let mut ptr = buf.as_mut_ptr();
+        for _ in 0..chunks {
+            // SAFETY: `chunks * 24 <= buf.len()`. Loads read `[0..16]` and `[8..24]`,
+            // stores write `[0..16]` and `[16..24]`: strictly within the 24-byte chunk.
+            unsafe {
+                let lo128 = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let hi128 = _mm_loadu_si128(ptr.add(8).cast::<__m128i>());
+                let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi128, lo128), unpack_shuf);
+                let r = _mm256_and_si256(v, mask_ff);
+                let g = _mm256_and_si256(_mm256_srli_epi32::<8>(v), mask_ff);
+                let b = _mm256_srli_epi32::<16>(v);
+
+                let r_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m00, r), _mm256_mullo_epi32(m01, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m02, b), v_bias),
+                );
+                let g_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m10, r), _mm256_mullo_epi32(m11, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m12, b), v_bias),
+                );
+                let b_acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(m20, r), _mm256_mullo_epi32(m21, g)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(m22, b), v_bias),
+                );
+
+                let r_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(r_acc), zero), mask_ff);
+                let g_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(g_acc), zero), mask_ff);
+                let b_out = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<12>(b_acc), zero), mask_ff);
+
+                let packed = _mm256_or_si256(
+                    _mm256_or_si256(r_out, _mm256_slli_epi32::<8>(g_out)),
+                    _mm256_slli_epi32::<16>(b_out),
+                );
+                let compact = _mm256_shuffle_epi8(packed, pack_shuf);
+                let p0 = _mm256_castsi256_si128(compact);
+                let p1 = _mm256_extracti128_si256::<1>(compact);
+                let out_lo = _mm_or_si128(p0, _mm_slli_si128::<12>(p1));
+                let out_hi = _mm_srli_si128::<4>(p1);
+                _mm_storeu_si128(ptr.cast::<__m128i>(), out_lo);
+                _mm_storel_epi64(ptr.add(16).cast::<__m128i>(), out_hi);
+                ptr = ptr.add(24);
+            }
+        }
+    }
+    let done = chunks * 24;
+    if done < buf.len() {
+        apply_matrix_rgb_scalar(&mut buf[done..], m, bias);
+    }
+}
+
 /// Applies `look` (mirror and colour adjustments) in place to a row-strided
 /// `XRGB8888`/`BGRA` buffer (bytes `[B, G, R, A]`), leaving the fourth byte untouched.
 pub fn apply_cpu_bgra(buf: &mut [u8], stride: usize, width: u32, height: u32, look: &Look) {
@@ -148,19 +413,13 @@ pub fn apply_cpu_bgra(buf: &mut [u8], stride: usize, width: u32, height: u32, lo
         return;
     }
     let (m, bias) = color_matrix(look);
-    for y in 0..h {
-        let at = y * stride;
-        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
-        for px in row.as_chunks_mut::<4>().0 {
-            let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
-            let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
-            let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
-            let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
-            px[0] = b_out;
-            px[1] = g_out;
-            px[2] = r_out;
-        }
+    #[cfg(target_arch = "x86_64")]
+    if w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { apply_matrix_bgra_avx2(buf, stride, row_bytes, h, &m, bias) };
+        return;
     }
+    apply_matrix_bgra_scalar(buf, stride, row_bytes, h, &m, bias);
 }
 
 /// Applies `look` (mirror and colour adjustments) in place to a tightly packed
@@ -187,15 +446,13 @@ pub fn apply_cpu_rgb(buf: &mut [u8], width: u32, look: &Look) {
         return;
     }
     let (m, bias) = color_matrix(look);
-    for px in buf.as_chunks_mut::<3>().0 {
-        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
-        let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
-        let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
-        let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
-        px[0] = r_out;
-        px[1] = g_out;
-        px[2] = b_out;
+    #[cfg(target_arch = "x86_64")]
+    if buf.len() >= 24 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { apply_matrix_rgb_avx2(buf, &m, bias) };
+        return;
     }
+    apply_matrix_rgb_scalar(buf, &m, bias);
 }
 
 /// The names of a look's values, as the control tree has them.
@@ -509,6 +766,95 @@ mod tests {
             }
             assert_eq!(&bgra[8..10], &[0xEE, 0xFF]);
             assert_eq!(&bgra[18..20], &[0xEE, 0xFF]);
+        }
+    }
+
+    #[test]
+    fn avx2_mirror_matches_scalar_across_edge_widths_and_strides() {
+        for width in [0usize, 1, 2, 7, 8, 15, 16, 17, 23, 24, 31, 32, 33, 48, 65] {
+            let height = 3usize;
+            let row_bytes = width * 4;
+            let mut tight: Vec<u8> = (0..row_bytes * height).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+            let mut tight_ref = tight.clone();
+            mirror_rows(&mut tight, width);
+            if width > 1 {
+                for row in tight_ref.chunks_exact_mut(row_bytes) {
+                    row.as_chunks_mut::<4>().0.reverse();
+                }
+            }
+            assert_eq!(tight, tight_ref, "tight width={width}");
+
+            let stride = row_bytes + 12;
+            let mut strided = vec![0xAAu8; stride * height];
+            for y in 0..height {
+                for x in 0..row_bytes {
+                    strided[y * stride + x] = ((y * 53 + x * 17 + 3) & 0xff) as u8;
+                }
+            }
+            let mut strided_ref = strided.clone();
+            mirror_rows_strided_4(&mut strided, stride, width, height);
+            if width > 1 {
+                for y in 0..height {
+                    strided_ref[y * stride..y * stride + row_bytes].as_chunks_mut::<4>().0.reverse();
+                }
+            }
+            assert_eq!(strided, strided_ref, "strided width={width}");
+        }
+    }
+
+    #[test]
+    fn avx2_color_matrix_is_bit_exact_with_scalar_for_bgra_and_rgb() {
+        let looks = [
+            Look { hue: 75.0, saturation: 1.5, contrast: 1.2, brightness: 0.9, ..Look::default() },
+            Look { hue: -145.0, saturation: 3.8, contrast: 3.9, brightness: 4.0, ..Look::default() },
+            Look { hue: 180.0, saturation: 0.0, contrast: 0.2, brightness: 0.5, ..Look::default() },
+            Look {
+                flip: true,
+                hue: 33.0,
+                saturation: 2.2,
+                contrast: 1.7,
+                brightness: 1.3,
+                ..Look::default()
+            },
+        ];
+        for look in looks {
+            let (m, bias) = color_matrix(&look);
+            for width in [1u32, 7, 8, 9, 15, 16, 17, 23, 24, 33, 64] {
+                let height = 3u32;
+                let w = width as usize;
+                let h = height as usize;
+                let row_bytes = w * 4;
+                let stride = row_bytes + 12;
+                let mut bgra = vec![0xCCu8; stride * h];
+                for y in 0..h {
+                    for x in 0..row_bytes {
+                        bgra[y * stride + x] = ((y * 89 + x * 31 + 11) & 0xff) as u8;
+                    }
+                }
+                let mut bgra_ref = bgra.clone();
+                apply_cpu_bgra(&mut bgra, stride, width, height, &look);
+                if look.flip && w > 1 {
+                    for y in 0..h {
+                        bgra_ref[y * stride..y * stride + row_bytes].as_chunks_mut::<4>().0.reverse();
+                    }
+                }
+                apply_matrix_bgra_scalar(&mut bgra_ref, stride, row_bytes, h, &m, bias);
+                assert_eq!(bgra, bgra_ref, "bgra width={width} look={look:?}");
+
+                // Tightly packed RGB with sentinel byte after slice to prove strictly in-place 24B ops.
+                let rgb_len = w * h * 3;
+                let mut rgb_backing: Vec<u8> =
+                    (0..rgb_len + 1).map(|i| ((i * 43 + 19) & 0xff) as u8).collect();
+                rgb_backing[rgb_len] = 0x5A;
+                let mut rgb_ref = rgb_backing[..rgb_len].to_vec();
+                apply_cpu_rgb(&mut rgb_backing[..rgb_len], width, &look);
+                if look.flip {
+                    mirror_rows_rgb(&mut rgb_ref, w);
+                }
+                apply_matrix_rgb_scalar(&mut rgb_ref, &m, bias);
+                assert_eq!(&rgb_backing[..rgb_len], rgb_ref.as_slice(), "rgb width={width} look={look:?}");
+                assert_eq!(rgb_backing[rgb_len], 0x5A, "sentinel untouched");
+            }
         }
     }
 }

@@ -28,6 +28,8 @@ pub struct Context {
     pub description: String,
     /// Window surfaces are to be made anew now and then: see [`Context::hoards_releases`].
     hoards_releases: bool,
+    /// Terminate `display` and release the EGL thread on drop (software surfaceless contexts only).
+    terminate_on_drop: bool,
 }
 
 /// A window the context can draw to.
@@ -77,13 +79,14 @@ impl Context {
             egl.get_platform_display(PLATFORM_SURFACELESS, std::ptr::null_mut(), &[egl::ATTRIB_NONE])
         }
         .map_err(|e| fail("no surfaceless EGL display for software rendering", e))?;
-        let context = Self::on_display(egl, display, false, "software".to_owned())?;
+        let mut context = Self::on_display(egl, display, false, "software".to_owned())?;
         if !context.gl.caps().software {
             return Err(GpuError(format!(
                 "software rendering requested, but EGL returned a hardware GPU ({})",
                 context.gl.caps().renderer
             )));
         }
+        context.terminate_on_drop = true;
         Ok(context)
     }
 
@@ -169,7 +172,16 @@ impl Context {
             Box::new(move |name| name.to_str().map_or(std::ptr::null(), &lookup)),
         );
         let description = format!("{} ({}, {name})", gl.caps().renderer, gl.caps().version);
-        Ok(Self { egl, display, config, context, gl, description, hoards_releases: false })
+        Ok(Self {
+            egl,
+            display,
+            config,
+            context,
+            gl,
+            description,
+            hoards_releases: false,
+            terminate_on_drop: false,
+        })
     }
 
     /// The handle everything else draws through.
@@ -225,6 +237,10 @@ impl Drop for Context {
     fn drop(&mut self) {
         let _ = self.egl.make_current(self.display, None, None, None);
         let _ = self.egl.destroy_context(self.display, self.context);
+        if self.terminate_on_drop {
+            let _ = self.egl.terminate(self.display);
+            let _ = self.egl.release_thread();
+        }
     }
 }
 

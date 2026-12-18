@@ -6,11 +6,11 @@ use std::rc::Rc;
 use wepaper_json::Value;
 
 use crate::doc::{
-    Blending, Dyn, EffectDoc, EffectUse, ImageObject, MaterialDoc, MaterialPass, ModelDoc, Object,
+    Blending, Dyn, EffectDoc, EffectFbo, EffectUse, ImageObject, MaterialDoc, MaterialPass, ModelDoc, Object,
     ObjectKind, Project, Scene, TextObject,
 };
 use crate::glsl::Combos;
-use crate::gpu::{Blend, Mesh};
+use crate::gpu::{Blend, Mesh, TextureFormat};
 use crate::math::Mat4;
 use crate::read::Files;
 use crate::read::puppet::layers_from_scene;
@@ -19,7 +19,7 @@ use crate::{Engine, Fill, LoadError, Viewport};
 use super::bindings::{Bindings, SceneField, Slot, holds};
 use super::particles::ParticleLayer;
 use super::puppet::PuppetState;
-use super::shade::{Feed, PassInput, Shade, TextureChoice, TextureRef};
+use super::shade::{Feed, PassInput, Shade, TextureChoice, TextureRef, value_floats};
 use super::{BufferSpec, Effect, ImageLayer, ImageMode, Layer, LayerKind, SceneInstance, SoundLayer, Step};
 
 impl SceneInstance {
@@ -343,6 +343,7 @@ impl SceneInstance {
             scratch_changes: Vec::new(),
             scratch_pictures: Vec::new(),
             scratch_named: Vec::new(),
+            cache: Default::default(),
         };
         instance.camera_layer = camera_layer.filter(|_| instance.perspective.is_some());
         instance.attached = instance.layers.iter().any(|layer| layer.attachment.is_some());
@@ -888,12 +889,120 @@ fn build_text(
     Ok(layer)
 }
 
+/// Maps an effect FBO `"format"` name to a GPU texture format (`None` inherits `frame.layer_format`).
+fn parse_fbo_format(name: &str) -> Option<TextureFormat> {
+    match name.to_ascii_lowercase().as_str() {
+        "r8" => Some(TextureFormat::R8),
+        "rg88" | "rg8" => Some(TextureFormat::Rg8),
+        "rgba8888" | "rgba8" => Some(TextureFormat::Rgba8),
+        _ => None,
+    }
+}
+
+/// Whether `blurprecise`'s static `"scale"` constant is at least `0.5` on every axis.
+fn blurprecise_scale_ge_half(effect_use: &EffectUse) -> bool {
+    for pass in effect_use.passes.iter().take(2) {
+        if let Some((_, dyn_val)) = pass.constants.iter().find(|(name, _)| name == "scale") {
+            if dyn_val.is_driven() {
+                return false;
+            }
+            let vals = value_floats(&dyn_val.value, 2);
+            if vals.iter().any(|&v| v < 0.5) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Effective FBO divisor for an effect's named intermediate target.
+///
+/// Low-frequency multi-tap effects (`shine`, `godrays`, `blurprecise`) use `state.authored` for
+/// `g_Texture0Resolution` so downsampling their scratch blur/ray FBOs preserves UV radii while
+/// sharply cutting fragment shading and FBO memory.
+fn effect_fbo_scale(effect: &EffectDoc, effect_use: &EffectUse, fbo: &EffectFbo, software: bool) -> f32 {
+    if fbo.width.is_some() || fbo.height.is_some() || fbo.fit.is_some() {
+        return fbo.scale;
+    }
+    let has_material =
+        |needle: &str| effect.passes.iter().any(|p| p.material.to_ascii_lowercase().contains(needle));
+    if (has_material("shine_cast") || has_material("godrays_cast"))
+        && matches!(fbo.name.as_str(), "_rt_HalfCompoBuffer1" | "_rt_HalfCompoBuffer2")
+        && fbo.scale >= 2.0
+    {
+        return if software { fbo.scale.max(4.0) } else { fbo.scale.max(3.0) };
+    }
+    if has_material("blur_precise_gaussian")
+        && fbo.name == "_rt_FullCompoBuffer1"
+        && (software || blurprecise_scale_ge_half(effect_use))
+    {
+        return fbo.scale.max(2.0);
+    }
+    fbo.scale
+}
+
+/// Computed properties for a named effect FBO prior to constructing [`BufferSpec`].
+struct FboProps {
+    scale: f32,
+    format: Option<TextureFormat>,
+    size_override: Option<(u32, u32)>,
+    fit: Option<u32>,
+    repeat: bool,
+}
+
+fn fbo_props(effect: &EffectDoc, effect_use: &EffectUse, fbo: &EffectFbo, software: bool) -> FboProps {
+    FboProps {
+        scale: effect_fbo_scale(effect, effect_use, fbo, software),
+        format: parse_fbo_format(&fbo.format),
+        size_override: fbo.width.zip(fbo.height),
+        fit: fbo.fit,
+        repeat: fbo.uvs.eq_ignore_ascii_case("repeat"),
+    }
+}
+
+/// Registers an effect-declared FBO, merging conservatively if another effect on the same
+/// layer already declared the same buffer name.
+fn declare_fbo(buffers: &mut Vec<BufferSpec>, name: &str, props: FboProps) -> usize {
+    if let Some(slot) = buffers.iter().position(|b| b.name == name) {
+        let existing = &mut buffers[slot];
+        // Keep the higher-resolution (smaller divisor) requirement when two effects share a name.
+        existing.scale = existing.scale.min(props.scale);
+        if existing.format != props.format {
+            existing.format = None;
+        }
+        if existing.size_override != props.size_override {
+            existing.size_override = None;
+        }
+        if existing.fit != props.fit {
+            existing.fit = None;
+        }
+        existing.repeat |= props.repeat;
+        return slot;
+    }
+    buffers.push(BufferSpec {
+        name: name.to_owned(),
+        scale: props.scale,
+        format: props.format,
+        size_override: props.size_override,
+        fit: props.fit,
+        repeat: props.repeat,
+    });
+    buffers.len() - 1
+}
+
 /// The slot of the layer buffer called `name`, declared on first mention.
 fn buffer_slot(buffers: &mut Vec<BufferSpec>, name: &str, scale: f32) -> usize {
     if let Some(slot) = buffers.iter().position(|b| b.name == name) {
         return slot;
     }
-    buffers.push(BufferSpec { name: name.to_owned(), scale });
+    buffers.push(BufferSpec {
+        name: name.to_owned(),
+        scale,
+        format: None,
+        size_override: None,
+        fit: None,
+        repeat: false,
+    });
     buffers.len() - 1
 }
 
@@ -906,8 +1015,10 @@ fn build_effect(
     lazy: bool,
 ) -> Result<Vec<Step>, String> {
     let effect = EffectDoc::parse(&read_doc(files, &effect_use.file)?);
+    let software = engine.gl.caps().software;
     for fbo in &effect.fbos {
-        buffer_slot(buffers, &fbo.name, fbo.scale);
+        let props = fbo_props(&effect, effect_use, fbo, software);
+        declare_fbo(buffers, &fbo.name, props);
     }
     let mut steps = Vec::new();
     // Overrides in the scene are per drawing pass, in order; commands do not count.
@@ -968,7 +1079,7 @@ fn build_effect(
         }
 
         let names: Vec<String> = buffers.iter().map(|b| b.name.clone()).collect();
-        let shade = Shade::compile(
+        let shade = Shade::compile_effect(
             &mut engine.share,
             files,
             &PassInput {
@@ -981,9 +1092,89 @@ fn build_effect(
                 lazy,
             },
             bindings,
+            software,
         )?;
         let target = pass.target.as_ref().map(|name| buffer_slot(buffers, name, 1.0));
         steps.push(Step::Draw { shade, target });
     }
     Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{EffectPass, PassOverride};
+
+    fn make_fbo(name: &str, scale: f32) -> EffectFbo {
+        EffectFbo {
+            name: name.to_owned(),
+            scale,
+            format: "rgba_backbuffer".to_owned(),
+            width: None,
+            height: None,
+            fit: None,
+            uvs: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_fbo_formats_and_downsampled_scales() {
+        assert_eq!(parse_fbo_format("r8"), Some(TextureFormat::R8));
+        assert_eq!(parse_fbo_format("rg88"), Some(TextureFormat::Rg8));
+        assert_eq!(parse_fbo_format("rgba8888"), Some(TextureFormat::Rgba8));
+        assert_eq!(parse_fbo_format("rgba_backbuffer"), None);
+        assert_eq!(parse_fbo_format(""), None);
+
+        let shine = EffectDoc {
+            name: "shine".to_owned(),
+            passes: vec![EffectPass {
+                material: "materials/effects/shine_cast.json".to_owned(),
+                ..EffectPass::default()
+            }],
+            fbos: vec![make_fbo("_rt_HalfCompoBuffer1", 2.0)],
+        };
+        let empty_use = EffectUse {
+            id: 0,
+            file: "effects/shine/effect.json".to_owned(),
+            name: String::new(),
+            visible: Dyn::constant(true),
+            passes: Vec::new(),
+        };
+        assert_eq!(effect_fbo_scale(&shine, &empty_use, &shine.fbos[0], false), 3.0);
+        assert_eq!(effect_fbo_scale(&shine, &empty_use, &shine.fbos[0], true), 4.0);
+
+        let blur = EffectDoc {
+            name: "blurprecise".to_owned(),
+            passes: vec![EffectPass {
+                material: "materials/effects/blur_precise_gaussian_x.json".to_owned(),
+                ..EffectPass::default()
+            }],
+            fbos: vec![make_fbo("_rt_FullCompoBuffer1", 1.0)],
+        };
+        // Default scale (1.0 >= 0.5): half-res on both GPU and SW.
+        assert_eq!(effect_fbo_scale(&blur, &empty_use, &blur.fbos[0], false), 2.0);
+        assert_eq!(effect_fbo_scale(&blur, &empty_use, &blur.fbos[0], true), 2.0);
+
+        // Small explicit scale (0.2 < 0.5): keep full-res on GPU, still half-res on SW.
+        let small_use = EffectUse {
+            passes: vec![PassOverride {
+                constants: vec![("scale".to_owned(), Dyn::constant(Value::String("0.2 0.2".to_owned())))],
+                ..PassOverride::default()
+            }],
+            ..empty_use.clone()
+        };
+        assert_eq!(effect_fbo_scale(&blur, &small_use, &blur.fbos[0], false), 1.0);
+        assert_eq!(effect_fbo_scale(&blur, &small_use, &blur.fbos[0], true), 2.0);
+
+        // Motionblur must never be downsampled.
+        let motion = EffectDoc {
+            name: "motionblur".to_owned(),
+            passes: vec![EffectPass {
+                material: "materials/effects/motionblur_combine.json".to_owned(),
+                ..EffectPass::default()
+            }],
+            fbos: vec![make_fbo("_rt_FullCompoBuffer1", 1.0)],
+        };
+        assert_eq!(effect_fbo_scale(&motion, &empty_use, &motion.fbos[0], true), 1.0);
+    }
 }

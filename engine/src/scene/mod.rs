@@ -29,7 +29,7 @@ use std::rc::Rc;
 use wepaper_json::Value;
 
 use crate::doc::Project;
-use crate::gpu::{Blend, Mesh, Target};
+use crate::gpu::{Blend, Mesh, Target, TextureFormat};
 use crate::math::Mat4;
 use crate::read::Files;
 use crate::{Engine, Fill, Viewport};
@@ -101,6 +101,14 @@ pub(crate) struct BufferSpec {
     pub(crate) name: String,
     /// How many times smaller than the layer it is.
     pub(crate) scale: f32,
+    /// Explicit pixel format override (`None` uses the scene's `layer_format`).
+    pub(crate) format: Option<TextureFormat>,
+    /// Fixed pixel dimensions (`width, height`), overriding layer-relative scaling.
+    pub(crate) size_override: Option<(u32, u32)>,
+    /// Fits the longest side to this many pixels while preserving layer aspect ratio.
+    pub(crate) fit: Option<u32>,
+    /// Whether the buffer samples with `GL_REPEAT` instead of `GL_CLAMP_TO_EDGE`.
+    pub(crate) repeat: bool,
 }
 
 /// An image layer.
@@ -450,8 +458,267 @@ pub struct SceneInstance {
     /// Reusable per-frame scratch buffers (zero steady-state heap allocations).
     scratch_passed: Vec<(usize, String, f32)>,
     scratch_changes: Vec<Change>,
-    scratch_pictures: Vec<(i64, Target, [f32; 2], usize)>,
+    scratch_pictures: Vec<draw::Picture>,
     scratch_named: Vec<Option<Target>>,
+    /// Cached static underlay, per-layer static effect/prefix/provider targets, and mutation epochs.
+    cache: SceneCache,
+}
+
+/// Consecutive identical-key draws required before baking a cached target.
+pub(crate) const CACHE_STABLE_DRAWS: u8 = 2;
+
+/// Maximum GPU memory owned by one scene's static caches on hardware GPUs (16 MiB).
+pub(crate) const MAX_CACHE_BYTES_GPU: u64 = 16 << 20;
+
+/// Maximum memory owned by one scene's static caches on software GL (32 MiB).
+pub(crate) const MAX_CACHE_BYTES_CPU: u64 = 32 << 20;
+
+/// Hysteresis probe preventing cache thrash during parallax motion, resize, or
+/// alternating multi-output draws on one shared scene.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct StableProbe {
+    last_hash: u64,
+    stable_draws: u8,
+}
+
+impl StableProbe {
+    pub(crate) fn observe(&mut self, key_hash: u64) -> bool {
+        if self.last_hash == key_hash && self.stable_draws > 0 {
+            self.stable_draws = self.stable_draws.saturating_add(1);
+        } else {
+            self.last_hash = key_hash;
+            self.stable_draws = 1;
+        }
+        self.stable_draws >= CACHE_STABLE_DRAWS
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_hash = 0;
+        self.stable_draws = 0;
+    }
+}
+
+/// Cache validity key for a baked static underlay `0..split`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnderlayKey {
+    pub(crate) split: usize,
+    pub(crate) size: (u32, u32),
+    pub(crate) format: TextureFormat,
+    pub(crate) vp_bits: [u32; 16],
+    pub(crate) clear_bits: [u32; 3],
+    pub(crate) effect_scale_bits: u32,
+    pub(crate) global_epoch: u64,
+    pub(crate) lights_epoch: u64,
+    pub(crate) prefix_epoch_hash: u64,
+    pub(crate) values_hash: u64,
+    pub(crate) pointer_bits: Option<[u32; 4]>,
+    pub(crate) audio_silent: bool,
+}
+
+impl UnderlayKey {
+    pub(crate) fn hash64(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.split as u64);
+        mix((u64::from(self.size.0) << 32) | u64::from(self.size.1));
+        mix(self.format as u64);
+        for word in self.vp_bits {
+            mix(u64::from(word));
+        }
+        for word in self.clear_bits {
+            mix(u64::from(word));
+        }
+        mix(u64::from(self.effect_scale_bits));
+        mix(self.global_epoch);
+        mix(self.lights_epoch);
+        mix(self.prefix_epoch_hash);
+        mix(self.values_hash);
+        if let Some(ptr) = self.pointer_bits {
+            mix(1);
+            for word in ptr {
+                mix(u64::from(word));
+            }
+        } else {
+            mix(0);
+        }
+        mix(u64::from(self.audio_silent));
+        h
+    }
+}
+
+/// Baked bottom static underlay `0..split`.
+pub(crate) struct UnderlayCache {
+    pub(crate) key: UnderlayKey,
+    pub(crate) target: Target,
+}
+
+/// Cache validity key for a per-layer static effect, prefix, or static hidden provider.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayerCacheKey {
+    pub(crate) cached_steps: usize,
+    pub(crate) size: (u32, u32),
+    pub(crate) format: TextureFormat,
+    pub(crate) effect_scale_bits: u32,
+    pub(crate) layer_epoch: u64,
+    pub(crate) values_hash: u64,
+    pub(crate) pointer_bits: Option<[u32; 4]>,
+    pub(crate) audio_silent: bool,
+}
+
+impl LayerCacheKey {
+    pub(crate) fn hash64(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.cached_steps as u64);
+        mix((u64::from(self.size.0) << 32) | u64::from(self.size.1));
+        mix(self.format as u64);
+        mix(u64::from(self.effect_scale_bits));
+        mix(self.layer_epoch);
+        mix(self.values_hash);
+        if let Some(ptr) = self.pointer_bits {
+            mix(1);
+            for word in ptr {
+                mix(u64::from(word));
+            }
+        } else {
+            mix(0);
+        }
+        mix(u64::from(self.audio_silent));
+        h
+    }
+}
+
+/// Cached post-effect (or static-prefix / static-provider) texture for one layer.
+pub(crate) struct LayerEffectCache {
+    pub(crate) key: LayerCacheKey,
+    pub(crate) target: Target,
+}
+
+/// Per-layer cache slot with hysteresis probe.
+#[derive(Default)]
+pub(crate) struct LayerCacheSlot {
+    pub(crate) entry: Option<LayerEffectCache>,
+    pub(crate) probe: StableProbe,
+}
+
+/// Scene-owned static render caches, mutation epochs, and memory budget accounting.
+#[derive(Default)]
+pub(crate) struct SceneCache {
+    pub(crate) global_epoch: u64,
+    pub(crate) lights_epoch: u64,
+    pub(crate) last_light_colors: Vec<[f32; 4]>,
+    pub(crate) last_light_places: Vec<[f32; 4]>,
+    pub(crate) value_epochs: Vec<u64>,
+    pub(crate) layer_content_epochs: Vec<u64>,
+    pub(crate) layer_transform_epochs: Vec<u64>,
+    pub(crate) underlay: Option<UnderlayCache>,
+    pub(crate) underlay_probe: StableProbe,
+    pub(crate) layers: Vec<LayerCacheSlot>,
+    pub(crate) bytes: u64,
+}
+
+impl SceneCache {
+    pub(crate) fn bump_global(&mut self) {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn bump_value(&mut self, slot: usize) {
+        if self.value_epochs.len() <= slot {
+            self.value_epochs.resize(slot + 1, 0);
+        }
+        self.value_epochs[slot] = self.value_epochs[slot].wrapping_add(1);
+    }
+
+    pub(crate) fn bump_layer_content(&mut self, layer: usize) {
+        if self.layer_content_epochs.len() <= layer {
+            self.layer_content_epochs.resize(layer + 1, 0);
+        }
+        self.layer_content_epochs[layer] = self.layer_content_epochs[layer].wrapping_add(1);
+    }
+
+    pub(crate) fn bump_layer_transform(&mut self, layer: usize) {
+        if self.layer_transform_epochs.len() <= layer {
+            self.layer_transform_epochs.resize(layer + 1, 0);
+        }
+        self.layer_transform_epochs[layer] = self.layer_transform_epochs[layer].wrapping_add(1);
+    }
+
+    pub(crate) fn layer_content_epoch(&self, layer: usize) -> u64 {
+        self.layer_content_epochs.get(layer).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn layer_transform_epoch(&self, layer: usize) -> u64 {
+        self.layer_transform_epochs.get(layer).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn value_epoch(&self, slot: usize) -> u64 {
+        self.value_epochs.get(slot).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn ensure_layers(&mut self, count: usize) {
+        if self.layers.len() < count {
+            self.layers.resize_with(count, LayerCacheSlot::default);
+        }
+    }
+
+    pub(crate) fn drop_underlay(&mut self) {
+        if let Some(old) = self.underlay.take() {
+            self.bytes = self.bytes.saturating_sub(old.target.bytes());
+        }
+    }
+
+    pub(crate) fn set_underlay(&mut self, entry: UnderlayCache) {
+        self.drop_underlay();
+        self.bytes = self.bytes.saturating_add(entry.target.bytes());
+        self.underlay = Some(entry);
+    }
+
+    pub(crate) fn drop_layer(&mut self, layer: usize) {
+        if let Some(slot) = self.layers.get_mut(layer)
+            && let Some(old) = slot.entry.take()
+        {
+            self.bytes = self.bytes.saturating_sub(old.target.bytes());
+        }
+    }
+
+    pub(crate) fn set_layer(&mut self, layer: usize, entry: LayerEffectCache) {
+        self.ensure_layers(layer + 1);
+        self.drop_layer(layer);
+        self.bytes = self.bytes.saturating_add(entry.target.bytes());
+        self.layers[layer].entry = Some(entry);
+    }
+
+    pub(crate) fn evict_layer(&mut self, layer: usize) {
+        self.drop_layer(layer);
+        if let Some(slot) = self.layers.get_mut(layer) {
+            slot.probe.reset();
+        }
+    }
+
+    /// Drops all cached GPU targets (used on Tier-3 deep pause); preserves epochs.
+    pub(crate) fn clear_targets(&mut self) {
+        self.drop_underlay();
+        self.underlay_probe.reset();
+        for slot in &mut self.layers {
+            slot.entry = None;
+            slot.probe.reset();
+        }
+        self.bytes = 0;
+    }
+
+    pub(crate) fn budget(software: bool) -> u64 {
+        if software { MAX_CACHE_BYTES_CPU } else { MAX_CACHE_BYTES_GPU }
+    }
+
+    pub(crate) fn can_fit(&self, additional: u64, software: bool) -> bool {
+        self.bytes.saturating_add(additional) <= Self::budget(software)
+    }
 }
 
 impl SceneInstance {
@@ -505,9 +772,12 @@ impl SceneInstance {
     fn apply(&mut self, change: Change) {
         match change {
             Change::Floats(Slot::Value(index), floats) => {
-                if let Some(value) = self.bindings.values.get_mut(index) {
+                if let Some(value) = self.bindings.values.get_mut(index)
+                    && value.as_slice() != &*floats
+                {
                     value.clear();
                     value.extend_from_slice(&floats);
+                    self.cache.bump_value(index);
                 }
             }
             Change::Floats(slot, floats) => {
@@ -517,45 +787,101 @@ impl SceneInstance {
                     floats.get(2).copied().unwrap_or(0.0),
                 ];
                 match slot {
-                    Slot::Scene(field) => match field {
-                        SceneField::Zoom => self.zoom = three[0].max(0.01),
-                        SceneField::Clear => self.clear = three,
-                        SceneField::ParallaxAmount => self.parallax.amount = three[0],
-                        SceneField::ParallaxDelay => self.parallax.delay = three[0].max(0.0),
-                        SceneField::ParallaxMouse => self.parallax.mouse_influence = three[0],
-                        SceneField::ShakeAmplitude => self.shake.amplitude = three[0],
-                        SceneField::ShakeRoughness => self.shake.roughness = three[0],
-                        SceneField::ShakeSpeed => self.shake.speed = three[0],
-                        SceneField::Ambient => self.ambient = three,
-                        SceneField::Skylight => self.skylight = three,
-                        SceneField::Bloom | SceneField::Parallax | SceneField::Shake => {}
-                    },
+                    Slot::Scene(field) => {
+                        let changed = match field {
+                            SceneField::Zoom => {
+                                let v = three[0].max(0.01);
+                                let c = self.zoom != v;
+                                self.zoom = v;
+                                c
+                            }
+                            SceneField::Clear => {
+                                let c = self.clear != three;
+                                self.clear = three;
+                                c
+                            }
+                            SceneField::ParallaxAmount => {
+                                let c = self.parallax.amount != three[0];
+                                self.parallax.amount = three[0];
+                                c
+                            }
+                            SceneField::ParallaxDelay => {
+                                let v = three[0].max(0.0);
+                                let c = self.parallax.delay != v;
+                                self.parallax.delay = v;
+                                c
+                            }
+                            SceneField::ParallaxMouse => {
+                                let c = self.parallax.mouse_influence != three[0];
+                                self.parallax.mouse_influence = three[0];
+                                c
+                            }
+                            SceneField::ShakeAmplitude => {
+                                let c = self.shake.amplitude != three[0];
+                                self.shake.amplitude = three[0];
+                                c
+                            }
+                            SceneField::ShakeRoughness => {
+                                let c = self.shake.roughness != three[0];
+                                self.shake.roughness = three[0];
+                                c
+                            }
+                            SceneField::ShakeSpeed => {
+                                let c = self.shake.speed != three[0];
+                                self.shake.speed = three[0];
+                                c
+                            }
+                            SceneField::Ambient => {
+                                let c = self.ambient != three;
+                                self.ambient = three;
+                                c
+                            }
+                            SceneField::Skylight => {
+                                let c = self.skylight != three;
+                                self.skylight = three;
+                                c
+                            }
+                            SceneField::Bloom | SceneField::Parallax | SceneField::Shake => false,
+                        };
+                        if changed {
+                            self.cache.bump_global();
+                        }
+                    }
                     Slot::LayerOrigin(layer) => {
                         if self.layers[layer].origin != three {
                             self.layers[layer].origin = three;
                             self.transforms_dirty = true;
+                            self.cache.bump_layer_transform(layer);
                         }
                     }
                     Slot::LayerScale(layer) => {
                         if self.layers[layer].scale != three {
                             self.layers[layer].scale = three;
                             self.transforms_dirty = true;
+                            self.cache.bump_layer_transform(layer);
                         }
                     }
                     Slot::LayerAngles(layer) => {
                         if self.layers[layer].angles != three {
                             self.layers[layer].angles = three;
                             self.transforms_dirty = true;
+                            self.cache.bump_layer_transform(layer);
                         }
                     }
                     Slot::LayerAlpha(layer) => {
-                        if let LayerKind::Image(image) = &mut self.layers[layer].kind {
+                        if let LayerKind::Image(image) = &mut self.layers[layer].kind
+                            && image.alpha != three[0]
+                        {
                             image.alpha = three[0];
+                            self.cache.bump_layer_content(layer);
                         }
                     }
                     Slot::LayerColor(layer) => {
-                        if let LayerKind::Image(image) = &mut self.layers[layer].kind {
+                        if let LayerKind::Image(image) = &mut self.layers[layer].kind
+                            && image.color != three
+                        {
                             image.color = three;
+                            self.cache.bump_layer_content(layer);
                         }
                     }
                     Slot::LayerVolume(layer) => {
@@ -564,12 +890,23 @@ impl SceneInstance {
                         }
                     }
                     Slot::Puppet(layer, which, field) => {
-                        if let Some(animation) = self.animation_layer(layer, which) {
+                        let changed = if let Some(animation) = self.animation_layer(layer, which) {
                             match field {
-                                PuppetField::Rate => animation.rate = three[0],
-                                PuppetField::Blend => animation.blend = three[0],
-                                PuppetField::Visible => {}
+                                PuppetField::Rate if animation.rate != three[0] => {
+                                    animation.rate = three[0];
+                                    true
+                                }
+                                PuppetField::Blend if animation.blend != three[0] => {
+                                    animation.blend = three[0];
+                                    true
+                                }
+                                _ => false,
                             }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.cache.bump_layer_transform(layer);
                         }
                     }
                     _ => {}
@@ -579,24 +916,54 @@ impl SceneInstance {
                 if self.layers[layer].visible != on {
                     self.layers[layer].visible = on;
                     self.transforms_dirty = true;
+                    self.cache.bump_layer_transform(layer);
                 }
             }
-            Change::Flag(Slot::Scene(field), on) => match field {
-                SceneField::Bloom => {
-                    if let Some(bloom) = &mut self.bloom {
-                        bloom.enabled = on;
+            Change::Flag(Slot::Scene(field), on) => {
+                let changed = match field {
+                    SceneField::Bloom => {
+                        let mut c = false;
+                        if let Some(bloom) = &mut self.bloom
+                            && bloom.enabled != on
+                        {
+                            bloom.enabled = on;
+                            c = true;
+                        }
+                        if let Some(bloom) = &mut self.hdr_bloom
+                            && bloom.enabled != on
+                        {
+                            bloom.enabled = on;
+                            c = true;
+                        }
+                        c
                     }
-                    if let Some(bloom) = &mut self.hdr_bloom {
-                        bloom.enabled = on;
+                    SceneField::Parallax => {
+                        let c = self.parallax.enabled != on;
+                        self.parallax.enabled = on;
+                        c
                     }
+                    SceneField::Shake => {
+                        let c = self.shake.enabled != on;
+                        self.shake.enabled = on;
+                        c
+                    }
+                    _ => false,
+                };
+                if changed {
+                    self.cache.bump_global();
                 }
-                SceneField::Parallax => self.parallax.enabled = on,
-                SceneField::Shake => self.shake.enabled = on,
-                _ => {}
-            },
+            }
             Change::Flag(Slot::Puppet(layer, which, _), on) => {
-                if let Some(animation) = self.animation_layer(layer, which) {
+                let changed = if let Some(animation) = self.animation_layer(layer, which)
+                    && animation.visible != on
+                {
                     animation.visible = on;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    self.cache.bump_layer_transform(layer);
                 }
             }
             Change::Flag(Slot::EffectVisible(layer, effect), on) => {
@@ -606,6 +973,7 @@ impl SceneInstance {
                 {
                     effect.visible = on;
                     image.effects_dirty = true;
+                    self.cache.bump_layer_content(layer);
                 }
             }
             Change::Text(Slot::LayerText(layer), new) => {
@@ -616,6 +984,7 @@ impl SceneInstance {
                     text.text = new;
                     text.static_text = false;
                     text.dirty = true;
+                    self.cache.bump_layer_content(layer);
                 }
             }
             Change::Flag(..) | Change::Text(..) => {}
@@ -684,33 +1053,45 @@ impl SceneInstance {
 
     /// Changes how the scene fills an output of another shape.
     pub fn set_fill(&mut self, fill: Fill) {
-        self.fill = fill;
+        if self.fill != fill {
+            self.fill = fill;
+            self.cache.bump_global();
+        }
     }
 
     /// Changes which part of the scene the output shows.
     pub fn set_frame(&mut self, frame: crate::Frame) {
-        self.frame = frame;
+        if self.frame != frame {
+            self.frame = frame;
+            self.cache.bump_global();
+        }
     }
 
     /// Sets the resolution scale for intermediate effect buffers (`0.25..=1.0`).
     pub fn set_effect_scale(&mut self, scale: f32) {
-        self.effect_scale = scale.clamp(0.25, 1.0);
+        let clamped = scale.clamp(0.25, 1.0);
+        if self.effect_scale != clamped {
+            self.effect_scale = clamped;
+            self.cache.bump_global();
+        }
     }
 
-    /// Evicts GPU textures of hidden layers unused for more than 30 seconds.
+    /// Evicts GPU textures and cached static effect targets of hidden layers unused for >30s.
     pub fn evict_hidden_textures(&mut self, now: f64) {
         const IDLE_EVICT_SECONDS: f64 = 30.0;
-        for layer in &mut self.layers {
+        for (index, layer) in self.layers.iter_mut().enumerate() {
             if layer.shown || layer.read {
                 continue;
             }
             evict_layer_textures(&mut layer.kind, Some((now, IDLE_EVICT_SECONDS)));
+            self.cache.evict_layer(index);
         }
     }
 
-    /// Evicts all GPU texture handles held by this scene (used on Tier-3 deep pause);
-    /// textures re-upload transparently on the next visible draw.
+    /// Evicts all GPU texture handles and cached static targets held by this scene (used on
+    /// Tier-3 deep pause); textures and caches rebuild transparently on the next visible draw.
     pub fn evict_all_textures(&mut self) {
+        self.cache.clear_targets();
         for layer in &mut self.layers {
             evict_layer_textures(&mut layer.kind, None);
         }

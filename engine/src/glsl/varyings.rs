@@ -81,6 +81,6 @@ impl Source {
                 None => text.push_str(line),
             }
         }
-        Source { stage: self.stage, text, declared: self.declared.clone() }
+        Source { stage: self.stage, text, declared: self.declared.clone(), stock: self.stock }
     }
 }

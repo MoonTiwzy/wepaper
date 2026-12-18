@@ -638,16 +638,20 @@ impl SceneHost<'_> {
         let (fps, frames) =
             puppet.animation(id).map_or((30.0, 0), |animation| (animation.fps, animation.frames));
         let playing = layer.skeleton_mut()?.layers.get_mut(which)?;
-        Some(match action {
+        let mut mutated = false;
+        let result = match action {
             "play" => {
+                mutated = !playing.running;
                 playing.running = true;
                 Datum::Null
             }
             "pause" => {
+                mutated = playing.running;
                 playing.running = false;
                 Datum::Null
             }
             "stop" => {
+                mutated = playing.running || playing.clock != 0.0;
                 playing.running = false;
                 playing.clock = 0.0;
                 Datum::Null
@@ -655,7 +659,9 @@ impl SceneHost<'_> {
             "isPlaying" => Datum::Bool(playing.running),
             "getFrame" => datum(&[playing.clock * fps]),
             "setFrame" => {
+                let before = playing.clock;
                 playing.seek(number(1)?, fps);
+                mutated = playing.clock != before;
                 Datum::Null
             }
             "get" => match arguments.get(1) {
@@ -674,9 +680,20 @@ impl SceneHost<'_> {
             "set" => match (arguments.get(1), arguments.get(2)) {
                 (Some(Datum::Text(what)), Some(value)) => {
                     match (what.as_str(), value) {
-                        ("rate", Datum::Number(rate)) => playing.rate = *rate as f32,
-                        ("blend", Datum::Number(blend)) => playing.blend = *blend as f32,
-                        ("visible", Datum::Bool(on)) => playing.visible = *on,
+                        ("rate", Datum::Number(rate)) => {
+                            let r = *rate as f32;
+                            mutated = playing.rate != r;
+                            playing.rate = r;
+                        }
+                        ("blend", Datum::Number(blend)) => {
+                            let b = *blend as f32;
+                            mutated = playing.blend != b;
+                            playing.blend = b;
+                        }
+                        ("visible", Datum::Bool(on)) => {
+                            mutated = playing.visible != *on;
+                            playing.visible = *on;
+                        }
                         _ => return None,
                     }
                     Datum::Null
@@ -684,7 +701,11 @@ impl SceneHost<'_> {
                 _ => return None,
             },
             _ => return None,
-        })
+        };
+        if mutated {
+            self.scene.cache.bump_layer_transform(index);
+        }
+        Some(result)
     }
 }
 
@@ -752,16 +773,37 @@ impl Host for SceneHost<'_> {
         }
         let floats = &stack[..count];
         let found = &mut self.scene.layers[index];
+        let mut transform_mutated = false;
+        let mut content_mutated = false;
         match (field, &mut found.kind) {
-            (Field::ParallaxDepth, _) if floats.len() >= 2 => found.parallax_depth = [floats[0], floats[1]],
-            (Field::EffectConstant(effect, name), LayerKind::Image(image)) => {
-                if let Some(effect) = image.effects.get_mut(effect) {
-                    effect.set_constant(name, floats, &mut self.scene.bindings.values);
+            (Field::ParallaxDepth, _) if floats.len() >= 2 => {
+                let next = [floats[0], floats[1]];
+                if found.parallax_depth != next {
+                    found.parallax_depth = next;
+                    transform_mutated = true;
                 }
             }
-            (Field::Named("brightness"), LayerKind::Image(image)) => image.brightness = floats[0],
+            (Field::EffectConstant(effect, name), LayerKind::Image(image)) => {
+                if let Some(effect) = image.effects.get_mut(effect)
+                    && effect.set_constant(name, floats, &mut self.scene.bindings.values)
+                {
+                    content_mutated = true;
+                }
+            }
+            (Field::Named("brightness"), LayerKind::Image(image)) => {
+                if image.brightness != floats[0] {
+                    image.brightness = floats[0];
+                    content_mutated = true;
+                }
+            }
             (Field::Named("volume"), LayerKind::Sound(sound)) => sound.volume = floats[0].clamp(0.0, 1.0),
             _ => {}
+        }
+        if transform_mutated {
+            self.scene.cache.bump_layer_transform(index);
+        }
+        if content_mutated {
+            self.scene.cache.bump_layer_content(index);
         }
     }
 
@@ -823,8 +865,12 @@ impl Host for SceneHost<'_> {
                 let to = number(0)?.max(0.0) as usize;
                 let order = &mut self.scene.order;
                 let from = order.iter().position(|layer| *layer == index)?;
-                let moved = order.remove(from);
-                order.insert(to.min(order.len()), moved);
+                let dest = to.min(order.len().saturating_sub(1));
+                if from != dest {
+                    let moved = order.remove(from);
+                    order.insert(dest, moved);
+                    self.scene.cache.bump_global();
+                }
                 Some(Datum::Null)
             }
             "getBoneCount" => Some(datum(&[match &self.layer(layer)?.kind {

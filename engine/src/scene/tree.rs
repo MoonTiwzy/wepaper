@@ -317,11 +317,15 @@ impl SceneInstance {
                 }
                 if transform_changed {
                     self.transforms_dirty = true;
-                }
-                if rest == ["volume"] {
+                    self.cache.bump_layer_transform(index);
+                } else if rest == ["parallax_depth"] {
+                    self.cache.bump_layer_transform(index);
+                } else if rest == ["volume"] {
                     // The player hears of its layer's new volume.
                     let (on, volume) = self.sound;
                     self.set_sound(on, volume);
+                } else {
+                    self.cache.bump_layer_content(index);
                 }
                 Ok(())
             }

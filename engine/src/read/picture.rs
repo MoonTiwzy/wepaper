@@ -189,14 +189,16 @@ fn expand_gray_alpha_in_place(buffer: &mut Vec<u8>, pixels: usize) {
 
 fn decode_png_compact(data: &[u8]) -> Result<DecodedPicture, PictureError> {
     let fail = |e: png::DecodingError| PictureError(format!("PNG: {e}"));
-    let mut decoder = png::Decoder::new(data);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(fail)?;
     let (width, height) = (reader.info().width, reader.info().height);
     if width > MAX_SIDE || height > MAX_SIDE {
         return Err(PictureError(format!("PNG: {width}x{height} is larger than any texture")));
     }
-    let out_size = reader.output_buffer_size();
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| PictureError("PNG: output buffer size overflow".to_owned()))?;
     let pixels = (width as usize) * (height as usize);
     // Reserve the final RGBA size upfront for RGB PNGs so in-place expansion never reallocates.
     let capacity =

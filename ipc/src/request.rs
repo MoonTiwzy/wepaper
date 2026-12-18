@@ -115,6 +115,9 @@ pub enum Request {
     Pause {
         /// The output; every output when `None`.
         output: Option<String>,
+        /// Whether the output is fully occluded (e.g. fullscreen window or display asleep),
+        /// allowing a 1x1 single-pixel pause buffer instead of a frozen snapshot.
+        covered: bool,
     },
     /// Lets a paused output (or all) play again.
     Resume {
@@ -185,7 +188,13 @@ impl Request {
                 message
             }
             Request::Hide { output } => obj! { "cmd" => "hide", "output" => on(output) },
-            Request::Pause { output } => obj! { "cmd" => "pause", "output" => on(output) },
+            Request::Pause { output, covered } => {
+                let mut message = obj! { "cmd" => "pause", "output" => on(output) };
+                if *covered && let Value::Object(map) = &mut message {
+                    map.insert("covered", Value::from(true));
+                }
+                message
+            }
             Request::Resume { output } => obj! { "cmd" => "resume", "output" => on(output) },
             Request::Snapshot { output, file, look, size, raw } => {
                 let mut message = obj! { "cmd" => "snapshot", "output" => on(output), "file" => file };
@@ -245,7 +254,14 @@ impl Request {
                     .map(|map| map.iter().map(|(name, value)| (name.to_owned(), value.clone())).collect()),
             },
             "hide" => Request::Hide { output: output()? },
-            "pause" => Request::Pause { output: output()? },
+            "pause" => Request::Pause {
+                output: output()?,
+                covered: match message.get("covered") {
+                    Value::Null => false,
+                    Value::Bool(covered) => *covered,
+                    _ => return Err("pause: \"covered\" is a boolean".to_owned()),
+                },
+            },
             "resume" => Request::Resume { output: output()? },
             "snapshot" => Request::Snapshot {
                 output: output()?,

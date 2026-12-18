@@ -1,5 +1,7 @@
 //! Textures.
 
+use std::cell::Cell;
+
 use glow::HasContext;
 
 use super::{Gl, GpuError, MemoryClass};
@@ -24,6 +26,10 @@ pub enum TextureFormat {
     Dxt3,
     /// BC3, compressed 4:1.
     Dxt5,
+    /// BC4 / RGTC1 (single-channel red), compressed 2:1 vs R8 (OpenGL 3.0 core).
+    Rgtc1,
+    /// BC5 / RGTC2 (two-channel red+green), compressed 2:1 vs RG8 (OpenGL 3.0 core).
+    Rgtc2,
     /// Four half floats a pixel: for buffers that hold more than 0..1.
     Rgba16F,
     /// Packed RGB float (11/11/10 bits), four bytes a pixel, no alpha.
@@ -39,8 +45,8 @@ impl TextureFormat {
             TextureFormat::Rgba8 => w * h * 4,
             TextureFormat::Rg8 => w * h * 2,
             TextureFormat::R8 => w * h,
-            TextureFormat::Dxt1 => blocks * 8,
-            TextureFormat::Dxt3 | TextureFormat::Dxt5 => blocks * 16,
+            TextureFormat::Dxt1 | TextureFormat::Rgtc1 => blocks * 8,
+            TextureFormat::Dxt3 | TextureFormat::Dxt5 | TextureFormat::Rgtc2 => blocks * 16,
             TextureFormat::Rgba16F => w * h * 8,
             TextureFormat::R11fG11fB10f => w * h * 4,
         }
@@ -55,6 +61,8 @@ impl TextureFormat {
             TextureFormat::Dxt1 => (COMPRESSED_RGBA_S3TC_DXT1, 0, 0),
             TextureFormat::Dxt3 => (COMPRESSED_RGBA_S3TC_DXT3, 0, 0),
             TextureFormat::Dxt5 => (COMPRESSED_RGBA_S3TC_DXT5, 0, 0),
+            TextureFormat::Rgtc1 => (glow::COMPRESSED_RED_RGTC1, 0, 0),
+            TextureFormat::Rgtc2 => (glow::COMPRESSED_RG_RGTC2, 0, 0),
             TextureFormat::Rgba16F => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
             TextureFormat::R11fG11fB10f => {
                 (glow::R11F_G11F_B10F, glow::RGB, glow::UNSIGNED_INT_10F_11F_11F_REV)
@@ -62,8 +70,19 @@ impl TextureFormat {
         }
     }
 
-    fn compressed(self) -> bool {
+    fn is_s3tc(self) -> bool {
         matches!(self, TextureFormat::Dxt1 | TextureFormat::Dxt3 | TextureFormat::Dxt5)
+    }
+
+    fn compressed(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Dxt1
+                | TextureFormat::Dxt3
+                | TextureFormat::Dxt5
+                | TextureFormat::Rgtc1
+                | TextureFormat::Rgtc2
+        )
     }
 }
 
@@ -88,7 +107,8 @@ pub struct TextureUpload {
     height: u32,
     format: TextureFormat,
     internal: u32,
-    compress_rgba: bool,
+    /// Uncompressed source pixel format when asking the driver to compress online.
+    online_upload: Option<TextureFormat>,
     bytes: u64,
     levels: u32,
     max_level: u32,
@@ -101,10 +121,9 @@ impl TextureUpload {
             return Err(GpuError(format!("texture level {level} has zero size ({width}x{height})")));
         }
         let raw = self.raw.expect("texture upload already finished");
-        let needed = if self.compress_rgba {
-            TextureFormat::Rgba8.level_size(width, height)
-        } else {
-            self.format.level_size(width, height)
+        let needed = match self.online_upload {
+            Some(src_format) => src_format.level_size(width, height),
+            None => self.format.level_size(width, height),
         };
         if (pixels.len() as u64) < needed {
             return Err(GpuError(format!(
@@ -114,9 +133,11 @@ impl TextureUpload {
         }
         let pixels = &pixels[..needed as usize];
         self.gl.bind_texture(15, raw);
-        let level_bytes = if self.compress_rgba {
+        let level_bytes = if let Some(src_format) = self.online_upload {
+            let (_, upload, kind) = src_format.gl();
             self.gl.tight_rows();
-            // SAFETY: context is current, `raw` is bound on unit 15, and `pixels` holds a full RGBA8 level.
+            // SAFETY: context is current, `raw` is bound on unit 15, rows are tight,
+            // and `pixels` holds a full uncompressed `src_format` level.
             unsafe {
                 self.gl.raw().tex_image_2d(
                     glow::TEXTURE_2D,
@@ -125,12 +146,12 @@ impl TextureUpload {
                     width as i32,
                     height as i32,
                     0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
+                    upload,
+                    kind,
                     glow::PixelUnpackData::Slice(Some(pixels)),
                 );
             }
-            compressed_level_bytes(&self.gl, level, width, height, self.format)
+            compressed_level_bytes(&self.gl, level, width, height, self.format, src_format)
         } else if self.format.compressed() {
             // SAFETY: context is current, `raw` is bound, and `pixels` holds the exact compressed byte count.
             unsafe {
@@ -191,6 +212,7 @@ impl TextureUpload {
             bytes: self.bytes,
             class: MemoryClass::Textures,
             levels: self.levels,
+            repeat: Cell::new(false),
         };
         texture.set_sampling(sampling, self.levels > 1);
         if let Some(swizzle) = swizzle {
@@ -212,7 +234,14 @@ impl Drop for TextureUpload {
 }
 
 /// Queries the driver for the actual compressed byte size of `level` on the currently bound 2D texture.
-fn compressed_level_bytes(gl: &Gl, level: u32, width: u32, height: u32, format: TextureFormat) -> u64 {
+fn compressed_level_bytes(
+    gl: &Gl,
+    level: u32,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    uncompressed: TextureFormat,
+) -> u64 {
     type GetTexLevelParameteriv = unsafe extern "system" fn(u32, i32, u32, *mut i32);
     let addr = gl.proc_address(c"glGetTexLevelParameteriv");
     if addr.is_null() {
@@ -232,7 +261,7 @@ fn compressed_level_bytes(gl: &Gl, level: u32, width: u32, height: u32, format: 
             }
             return format.level_size(width, height);
         }
-        TextureFormat::Rgba8.level_size(width, height)
+        uncompressed.level_size(width, height)
     }
 }
 
@@ -250,26 +279,25 @@ pub struct Texture {
     class: MemoryClass,
     /// How many levels it has.
     pub levels: u32,
+    /// Cached wrap mode (`true` = `GL_REPEAT`, `false` = `GL_CLAMP_TO_EDGE`).
+    repeat: Cell<bool>,
 }
 
 impl Texture {
-    /// Starts uploading a texture one mipmap level at a time.
-    pub fn begin_upload(
+    fn start_upload(
         gl: &Gl,
         format: TextureFormat,
+        internal: u32,
+        online_upload: Option<TextureFormat>,
         width: u32,
         height: u32,
     ) -> Result<TextureUpload, GpuError> {
-        if format.compressed() && !gl.caps().s3tc {
-            return Err(GpuError("this GPU cannot use DXT-compressed textures".to_owned()));
-        }
         let limit = gl.caps().max_texture_size;
         if width == 0 || height == 0 || width > limit || height > limit {
             return Err(GpuError(format!(
                 "a {width}x{height} texture is outside what this GPU takes (up to {limit})"
             )));
         }
-        let (internal, _, _) = format.gl();
         // SAFETY: the context is current.
         let raw = unsafe { gl.raw().create_texture().map_err(GpuError)? };
         Ok(TextureUpload {
@@ -279,11 +307,25 @@ impl Texture {
             height,
             format,
             internal,
-            compress_rgba: false,
+            online_upload,
             bytes: 0,
             levels: 0,
             max_level: 0,
         })
+    }
+
+    /// Starts uploading a texture one mipmap level at a time.
+    pub fn begin_upload(
+        gl: &Gl,
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureUpload, GpuError> {
+        if format.is_s3tc() && !gl.caps().s3tc {
+            return Err(GpuError("this GPU cannot use DXT-compressed textures".to_owned()));
+        }
+        let (internal, _, _) = format.gl();
+        Self::start_upload(gl, format, internal, None, width, height)
     }
 
     /// Starts uploading RGBA8 mipmap levels to be compressed online by the driver into S3TC
@@ -297,31 +339,36 @@ impl Texture {
         if !gl.caps().s3tc {
             return Err(GpuError("this GPU cannot use DXT-compressed textures".to_owned()));
         }
-        let limit = gl.caps().max_texture_size;
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return Err(GpuError(format!(
-                "a {width}x{height} texture is outside what this GPU takes (up to {limit})"
-            )));
-        }
         let (format, internal) = if opaque {
             (TextureFormat::Dxt1, COMPRESSED_RGB_S3TC_DXT1)
         } else {
             (TextureFormat::Dxt5, COMPRESSED_RGBA_S3TC_DXT5)
         };
-        // SAFETY: the context is current.
-        let raw = unsafe { gl.raw().create_texture().map_err(GpuError)? };
-        Ok(TextureUpload {
-            gl: gl.clone(),
-            raw: Some(raw),
+        Self::start_upload(gl, format, internal, Some(TextureFormat::Rgba8), width, height)
+    }
+
+    /// Starts uploading R8 mipmap levels to be compressed online into OpenGL 3.0 core `RGTC1` (BC4).
+    pub fn begin_compressed_r8_upload(gl: &Gl, width: u32, height: u32) -> Result<TextureUpload, GpuError> {
+        Self::start_upload(
+            gl,
+            TextureFormat::Rgtc1,
+            glow::COMPRESSED_RED_RGTC1,
+            Some(TextureFormat::R8),
             width,
             height,
-            format,
-            internal,
-            compress_rgba: true,
-            bytes: 0,
-            levels: 0,
-            max_level: 0,
-        })
+        )
+    }
+
+    /// Starts uploading RG8 mipmap levels to be compressed online into OpenGL 3.0 core `RGTC2` (BC5).
+    pub fn begin_compressed_rg8_upload(gl: &Gl, width: u32, height: u32) -> Result<TextureUpload, GpuError> {
+        Self::start_upload(
+            gl,
+            TextureFormat::Rgtc2,
+            glow::COMPRESSED_RG_RGTC2,
+            Some(TextureFormat::Rg8),
+            width,
+            height,
+        )
     }
 
     /// Uploads `levels` (width, height, pixels), largest first, as one texture.
@@ -368,6 +415,42 @@ impl Texture {
             upload.level(level as u32, w, h, pixels)?;
         }
         upload.finish(sampling, None)
+    }
+
+    /// Uploads R8 `levels` and asks the driver to store them `RGTC1`-compressed (BC4),
+    /// with an optional `GL_TEXTURE_SWIZZLE_RGBA` mask.
+    pub fn from_r8_compressed(
+        gl: &Gl,
+        levels: &[(u32, u32, &[u8])],
+        sampling: Sampling,
+        swizzle: Option<[u32; 4]>,
+    ) -> Result<Self, GpuError> {
+        let Some(&(width, height, _)) = levels.first() else {
+            return Err(GpuError("a texture needs at least one level".to_owned()));
+        };
+        let mut upload = Self::begin_compressed_r8_upload(gl, width, height)?;
+        for (level, &(w, h, pixels)) in levels.iter().enumerate() {
+            upload.level(level as u32, w, h, pixels)?;
+        }
+        upload.finish(sampling, swizzle)
+    }
+
+    /// Uploads RG8 `levels` and asks the driver to store them `RGTC2`-compressed (BC5),
+    /// with an optional `GL_TEXTURE_SWIZZLE_RGBA` mask.
+    pub fn from_rg8_compressed(
+        gl: &Gl,
+        levels: &[(u32, u32, &[u8])],
+        sampling: Sampling,
+        swizzle: Option<[u32; 4]>,
+    ) -> Result<Self, GpuError> {
+        let Some(&(width, height, _)) = levels.first() else {
+            return Err(GpuError("a texture needs at least one level".to_owned()));
+        };
+        let mut upload = Self::begin_compressed_rg8_upload(gl, width, height)?;
+        for (level, &(w, h, pixels)) in levels.iter().enumerate() {
+            upload.level(level as u32, w, h, pixels)?;
+        }
+        upload.finish(sampling, swizzle)
     }
 
     /// A texture with storage and no contents, counted under `class`.
@@ -420,7 +503,17 @@ impl Texture {
             gl.raw().tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, levels as i32 - 1);
             raw
         };
-        let texture = Self { gl: gl.clone(), raw, width, height, format, bytes, class, levels };
+        let texture = Self {
+            gl: gl.clone(),
+            raw,
+            width,
+            height,
+            format,
+            bytes,
+            class,
+            levels,
+            repeat: Cell::new(false),
+        };
         texture.set_sampling(Sampling { clamp: true, nearest: false }, levels > 1);
         gl.account(class, bytes as i64);
         Ok(texture)
@@ -518,8 +611,25 @@ impl Texture {
         }
     }
 
+    /// Switches texture coordinate wrapping between `GL_REPEAT` (`true`) and `GL_CLAMP_TO_EDGE` (`false`).
+    pub fn set_repeat(&self, repeat: bool) {
+        if self.repeat.get() == repeat {
+            return;
+        }
+        self.repeat.set(repeat);
+        let wrap = if repeat { glow::REPEAT } else { glow::CLAMP_TO_EDGE } as i32;
+        self.gl.bind_texture(15, self.raw);
+        // SAFETY: plain parameter changes on the texture bound above.
+        unsafe {
+            let gl = self.gl.raw();
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap);
+        }
+    }
+
     /// Changes how the texture is sampled.
     pub fn set_sampling(&self, sampling: Sampling, mipmaps: bool) {
+        self.repeat.set(!sampling.clamp);
         let wrap = if sampling.clamp { glow::CLAMP_TO_EDGE } else { glow::REPEAT } as i32;
         let (min, mag) = match (sampling.nearest, mipmaps) {
             (true, _) => (glow::NEAREST, glow::NEAREST),
@@ -572,7 +682,17 @@ mod tests {
         assert_eq!(TextureFormat::Dxt1.level_size(4, 4), 8);
         assert_eq!(TextureFormat::Dxt1.level_size(1, 1), 8);
         assert_eq!(TextureFormat::Dxt5.level_size(5, 5), 4 * 16);
+        assert_eq!(TextureFormat::Rgtc1.level_size(4, 4), 8);
+        assert_eq!(TextureFormat::Rgtc1.level_size(1, 1), 8);
+        assert_eq!(TextureFormat::Rgtc1.level_size(8192, 4602), 2048 * 1151 * 8);
+        assert_eq!(TextureFormat::Rgtc2.level_size(5, 5), 4 * 16);
+        assert_eq!(TextureFormat::Rgtc2.level_size(1920, 1080), 480 * 270 * 16);
         assert!(!TextureFormat::R11fG11fB10f.compressed());
         assert!(TextureFormat::Dxt1.compressed());
+        assert!(TextureFormat::Dxt1.is_s3tc());
+        assert!(TextureFormat::Rgtc1.compressed());
+        assert!(TextureFormat::Rgtc2.compressed());
+        assert!(!TextureFormat::Rgtc1.is_s3tc());
+        assert!(!TextureFormat::Rgtc2.is_s3tc());
     }
 }

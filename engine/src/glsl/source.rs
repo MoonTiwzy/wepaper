@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use super::declared::Declared;
-use super::{fixups, prelude};
+use super::stock::StockShader;
+use super::{fixups, prelude, stock};
 
 /// What marks the start of the shader's own text in assembled source.
 pub(super) const BODY: &str = "#line 1\n";
@@ -32,6 +33,8 @@ pub struct Source {
     pub text: String,
     /// What its comments declare.
     pub declared: Declared,
+    /// Verified stock effect shader kind, when this source matches an unmodified stock shader.
+    pub stock: Option<StockShader>,
 }
 
 impl Source {
@@ -43,8 +46,9 @@ impl Source {
         let mut inlined = String::with_capacity(text.len() * 2);
         inline(text, include, &mut HashSet::new(), &mut inlined, 0);
         let declared = Declared::scan(&inlined);
-        let text = fixups::hoist_samplers(&fixups::rename_own_mod(&fixups::rename_reserved(&inlined)));
-        Self { stage, text, declared }
+        let repaired = fixups::hoist_samplers(&fixups::rename_own_mod(&fixups::rename_reserved(&inlined)));
+        let (text, stock) = stock::optimize(stage, repaired);
+        Self { stage, text, declared, stock }
     }
 
     /// The complete GLSL for the driver, with `combos` defined.

@@ -10,7 +10,7 @@ use wepaper_json::{Map, Value, obj};
 
 use super::plugins::{Happening, Kind, RenderEnv};
 use super::settings::{KEYS, Remembered, Renderer, Settings, typed_flag, typed_number};
-use super::{Backend, Daemon, Shown, SlotMedia, fill_to_fit};
+use super::{Daemon, Shown, SlotMedia, fill_to_fit};
 
 thread_local! {
     /// Cached `(captured_at, daytime_fraction)` updated at most once per second so the
@@ -134,6 +134,7 @@ fn output_node(
         // Not a screen: its frames go to a program (`devices/<name>`).
         "device" => device,
         "paused" => slot.paused,
+        "covered" => slot.covered,
         "fill" => slot.shown.fill.map(Fill::name),
         "look" => slot.shown.look.to_value(),
         // The count of the last full second; nothing drawn for two means none.
@@ -261,6 +262,7 @@ impl Daemon {
                     Value::from("cpu-renderer"),
                     Value::from("render-scale"),
                     Value::from("pause-vram"),
+                    Value::from("single-pixel-pause"),
                 ],
                 "gpu" => self.backend.description(),
             }),
@@ -304,6 +306,7 @@ impl Daemon {
                     slot.arriving = None;
                     slot.linger = false;
                     slot.ghost = None;
+                    slot.covered = false;
                     slot.paused_since = None;
                     slot.pause_tier = 0;
                     slot.shown = Shown::default();
@@ -340,8 +343,8 @@ impl Daemon {
                 self.save_state();
                 Value::Null
             }),
-            Request::Pause { output } => self.pause(output.as_deref(), true),
-            Request::Resume { output } => self.pause(output.as_deref(), false),
+            Request::Pause { output, covered } => self.pause(output.as_deref(), true, Some(covered)),
+            Request::Resume { output } => self.pause(output.as_deref(), false, Some(false)),
             Request::Snapshot { output, file, look, size, raw } => self
                 .snapshot(output.as_deref(), Path::new(&file), look, size, raw)
                 .map(|drawn| drawn.to_value()),
@@ -367,22 +370,32 @@ impl Daemon {
         }
     }
 
-    fn pause(&mut self, output: Option<&str>, paused: bool) -> Result<Value, String> {
+    fn pause(&mut self, output: Option<&str>, paused: bool, covered: Option<bool>) -> Result<Value, String> {
         let now = Instant::now();
         let ids = self.targets(output)?;
         let mut touched_scenes = Vec::new();
+        let mut covered_changes = Vec::new();
         for id in ids {
             let mut scene_id = None;
             if let Some(slot) = self.slots.get_mut(&id) {
+                let was_paused = slot.paused;
+                let prev_covered = slot.covered;
                 slot.paused = paused;
                 if paused {
+                    if let Some(cov) = covered {
+                        slot.covered = cov;
+                    }
                     // Tier 1 immediate reclamation: drop transient transition buffers.
                     slot.ghost = None;
                     if slot.paused_since.is_none() {
                         slot.paused_since = Some(now);
                     }
                     slot.pause_tier = slot.pause_tier.max(1);
+                    if was_paused && prev_covered != slot.covered {
+                        covered_changes.push((id, prev_covered, slot.covered));
+                    }
                 } else {
+                    slot.covered = false;
                     slot.paused_since = None;
                     slot.pause_tier = 0;
                     slot.stale = true;
@@ -420,6 +433,9 @@ impl Daemon {
                 output,
                 ..Happening::default()
             });
+        }
+        for (id, prev, cov) in covered_changes {
+            self.apply_covered_transition(id, prev, cov, now);
         }
         for sid in touched_scenes {
             self.sync_shared_scene_pause(sid);
@@ -517,7 +533,25 @@ impl Daemon {
             }
             ["outputs", name, "paused"] => {
                 let paused = typed_flag(value).ok_or("paused takes true or false")?;
-                self.pause(Some(name), paused).map(|_| ())
+                let covered = if paused { None } else { Some(false) };
+                self.pause(Some(name), paused, covered).map(|_| ())
+            }
+            ["outputs", name, "covered"] => {
+                let covered = typed_flag(value).ok_or("covered takes true or false")?;
+                let now = Instant::now();
+                for id in self.targets(Some(name))? {
+                    let prev_covered = match self.slots.get_mut(&id) {
+                        Some(slot) => {
+                            let prev = slot.covered;
+                            slot.covered = covered;
+                            prev
+                        }
+                        None => continue,
+                    };
+                    self.apply_covered_transition(id, prev_covered, covered, now);
+                }
+                self.notify(&format!("outputs/{name}/covered"), Value::from(covered));
+                Ok(())
             }
             ["outputs", name, "look", key] => {
                 let ids = self.targets(Some(name))?;
@@ -925,6 +959,7 @@ impl Daemon {
                 for renderer in self.slots.values_mut().filter_map(|slot| slot.renderer.as_mut()) {
                     renderer.send(&obj! { "cmd" => "fps", "value" => self.settings.fps });
                 }
+                self.backend.set_video_target_fps(f64::from(self.settings.fps));
                 self.sync_engine_limits();
             }
             "fill" => {
@@ -1085,16 +1120,15 @@ impl Daemon {
             let stream = video.stream().clone();
             let stream_ref = stream.borrow();
             let cpu_frame = stream_ref.cpu_frame().ok_or("the video has not produced a frame yet")?;
-            let Backend::Cpu { scratch_rgba, .. } = &mut self.backend else {
-                return Err("unexpected backend".to_owned());
-            };
+            // One-shot RGBA buffer dropped immediately after writing (never retains up to 33 MiB).
+            let mut scratch_rgba = Vec::new();
             let framing = super::look_framing(&drawn);
             wepaper_ipc::Cut::new(cpu_frame.size(), size, fill_to_fit(fill), framing)
-                .apply_bgr0_to_rgba_strided(cpu_frame.bytes(), cpu_frame.stride(), scratch_rgba);
+                .apply_bgr0_to_rgba_strided(cpu_frame.bytes(), cpu_frame.stride(), &mut scratch_rgba);
             if drawn.flip {
-                super::look::mirror_rows(scratch_rgba, size.0 as usize);
+                super::look::mirror_rows(&mut scratch_rgba, size.0 as usize);
             }
-            write_snapshot(file, size, scratch_rgba, raw)?;
+            write_snapshot(file, size, &scratch_rgba, raw)?;
             return Ok(drawn.framing());
         }
 

@@ -15,6 +15,11 @@ authors = ["MoonTiwzy"]
 wepaper-engine = { path = "engine", version = "0.3.2" }
 wepaper-ipc = { path = "ipc", version = "0.3.2" }
 wepaper-json = { path = "json", version = "0.3.2" }
+glow = "0.16"
+lexopt = "0.3"
+libc = "0.2"
+log = "0.4"
+png = "0.18"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -48,13 +53,12 @@ script = ["wepaper-engine/script"]
 wepaper-engine.workspace = true
 wepaper-ipc.workspace = true
 wepaper-json.workspace = true
-glow = "0.16"
-lexopt = "0.3"
-libc = "0.2"
-log = "0.4"
-png = "0.17"
-wayland-client = "0.31"
-wayland-backend = { version = "0.3", features = ["client_system"] }
+glow.workspace = true
+lexopt.workspace = true
+libc.workspace = true
+log.workspace = true
+png.workspace = true
+wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-egl = "0.32"
@@ -62,7 +66,33 @@ wayland-egl = "0.32"
 [lints]
 workspace = true
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 panic = "abort"
 strip = true
+
+# QuickJS's 56k-LOC C interpreter dominates clean release builds at -O3; -Os cuts
+# its compile time ~42% and trims binary size while SceneScript callbacks stay <0.1 ms.
+[profile.release.package.rquickjs-sys]
+opt-level = "s"
+
+# Thin FFI wrappers over C GTK4/WebKitGTK for the optional wepaper-web plugin.
+[profile.release.package.gtk4]
+opt-level = 1
+[profile.release.package.gio]
+opt-level = 1
+[profile.release.package.glib]
+opt-level = 1
+[profile.release.package.gdk4]
+opt-level = 1
+[profile.release.package.gsk4]
+opt-level = 1
+[profile.release.package.webkit6]
+opt-level = 1
+[profile.release.package.pango]
+opt-level = 1
+[profile.release.package.soup3]
+opt-level = 1

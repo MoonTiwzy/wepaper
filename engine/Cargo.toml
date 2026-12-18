@@ -14,18 +14,15 @@ script = ["dep:rquickjs"]
 
 [dependencies]
 wepaper-json.workspace = true
-ab_glyph = "0.2"
-glow = "0.16"
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+glow.workspace = true
 khronos-egl = { version = "6", features = ["dynamic"] }
-libc = "0.2"
+libc.workspace = true
 libloading = "0.8"
-log = "0.4"
-png = "0.17"
+log.workspace = true
+png.workspace = true
 rquickjs = { version = "0.9", default-features = false, features = ["loader"], optional = true }
 zune-jpeg = "0.4"
-
-[dev-dependencies]
-glow = "0.16"
 
 [lints]
 workspace = true

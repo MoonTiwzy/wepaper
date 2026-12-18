@@ -37,6 +37,14 @@ pub struct EffectFbo {
     pub scale: f32,
     /// Its pixel format's name.
     pub format: String,
+    /// Explicit pixel width (`"width"`), when fixed-size.
+    pub width: Option<u32>,
+    /// Explicit pixel height (`"height"`), when fixed-size.
+    pub height: Option<u32>,
+    /// Maximum side fit (`"fit"`), scaling proportionally within `fit x fit`.
+    pub fit: Option<u32>,
+    /// Sampling wrap mode (`"uvs"`), e.g. `"repeat"`.
+    pub uvs: String,
 }
 
 /// An effect.
@@ -78,6 +86,8 @@ impl EffectDoc {
                 source: text(pass, "source"),
             })
             .collect();
+        let positive_u32 =
+            |doc: &Value, key: &str| i32::from_doc(doc.get(key)).filter(|&v| v > 0).map(|v| v as u32);
         let fbos = doc
             .get("fbos")
             .items()
@@ -86,9 +96,55 @@ impl EffectDoc {
                     name: text(fbo, "name")?,
                     scale: f32::from_doc(fbo.get("scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
                     format: text(fbo, "format").unwrap_or_default(),
+                    width: positive_u32(fbo, "width"),
+                    height: positive_u32(fbo, "height"),
+                    fit: positive_u32(fbo, "fit"),
+                    uvs: text(fbo, "uvs").unwrap_or_default(),
                 })
             })
             .collect();
         Self { name: text(doc, "name").unwrap_or_default(), passes, fbos }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fbo_dimensions_fit_format_and_uvs() {
+        let doc = wepaper_json::parse(
+            r#"{
+                "name": "glitter",
+                "fbos": [
+                    { "name": "_rt_GlitterTiles", "width": 256, "height": 256, "format": "r8", "uvs": "repeat" },
+                    { "name": "_rt_EightBuffer1", "fit": 512, "format": "rgba8888" },
+                    { "name": "_rt_HalfCompoBuffer1", "scale": 2, "format": "rgba_backbuffer" },
+                    { "name": "_rt_BadDims", "width": 0, "height": -4, "fit": 0, "scale": -2 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let parsed = EffectDoc::parse(&doc);
+        assert_eq!(parsed.fbos.len(), 4);
+        assert_eq!(parsed.fbos[0].width, Some(256));
+        assert_eq!(parsed.fbos[0].height, Some(256));
+        assert_eq!(parsed.fbos[0].fit, None);
+        assert_eq!(parsed.fbos[0].format, "r8");
+        assert_eq!(parsed.fbos[0].uvs, "repeat");
+
+        assert_eq!(parsed.fbos[1].width, None);
+        assert_eq!(parsed.fbos[1].height, None);
+        assert_eq!(parsed.fbos[1].fit, Some(512));
+        assert_eq!(parsed.fbos[1].format, "rgba8888");
+        assert_eq!(parsed.fbos[1].uvs, "");
+
+        assert_eq!(parsed.fbos[2].scale, 2.0);
+        assert_eq!(parsed.fbos[2].format, "rgba_backbuffer");
+
+        assert_eq!(parsed.fbos[3].width, None);
+        assert_eq!(parsed.fbos[3].height, None);
+        assert_eq!(parsed.fbos[3].fit, None);
+        assert_eq!(parsed.fbos[3].scale, 1.0);
     }
 }

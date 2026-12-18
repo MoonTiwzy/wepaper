@@ -489,12 +489,20 @@ impl Device {
         self.post.fading.load(Ordering::Relaxed)
     }
 
+    /// Drops only the offscreen GL render target and readback scratch buffer while
+    /// preserving any active program, shown frame, fade, and recycled CPU buffers
+    /// (used when tearing down an idle software GL context).
+    /// Call with the GL context current if `self.frame` may be `Some`.
+    pub fn release_gl_target(&mut self) {
+        self.frame = None;
+        self.rgba_scratch = Vec::new();
+    }
+
     /// Drops transient GPU/CPU render buffers and any active fade while keeping the
     /// program running with its last shown frame (e.g. on pause or switch to plugin).
     /// Call with the GL context current if `self.frame` may be `Some`.
     pub fn release_buffers(&mut self) {
-        self.frame = None;
-        self.rgba_scratch = Vec::new();
+        self.release_gl_target();
         let mut parcel = self.post.open();
         parcel.fade = None;
         parcel.spare = None;
@@ -935,6 +943,11 @@ mod tests {
         device.turn(Duration::from_millis(400));
         assert!(device.post.open().fade.is_some());
         assert!(device.fading());
+        device.rgba_scratch = vec![1; 16];
+        device.release_gl_target();
+        assert!(device.rgba_scratch.is_empty());
+        assert!(device.fading(), "release_gl_target preserves active CPU fade");
+        assert!(device.post.open().shown.is_some(), "release_gl_target preserves shown frame");
         device.release_buffers();
         assert!(!device.fading());
         assert!(device.post.open().fade.is_none());

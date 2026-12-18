@@ -113,21 +113,7 @@ fn blend8(dst: &mut [u8; 8], src: &[u8; 8], new64: u64, old64: u64) {
     *dst = (lo | hi).to_ne_bytes();
 }
 
-/// Mixes `frame` with `from`, byte for byte: `amount` of `frame` (0 to 1), the rest
-/// of `from`. Bit-exact with `((frame * new + from * (256 - new)) >> 8)`.
-pub fn mix(frame: &mut [u8], from: &[u8], amount: f32) {
-    let len = frame.len().min(from.len());
-    let frame = &mut frame[..len];
-    let from = &from[..len];
-    let new = (amount.clamp(0.0, 1.0) * 256.0).round() as u32;
-    if new >= 256 {
-        return;
-    }
-    if new == 0 {
-        frame.copy_from_slice(from);
-        return;
-    }
-    let old = 256 - new;
+fn mix_scalar(frame: &mut [u8], from: &[u8], new: u32, old: u32) {
     let new64 = u64::from(new);
     let old64 = u64::from(old);
 
@@ -151,6 +137,110 @@ pub fn mix(frame: &mut [u8], from: &[u8], amount: f32) {
     }
 }
 
+/// Mixes `frame` and `from` (`frame.len() == from.len()`, `1 <= new <= 255`, `old = 256 - new`)
+/// 32 bytes per iteration using AVX2 in-lane 16-bit multiply-add without cross-lane permutes.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn mix_avx2(frame: &mut [u8], from: &[u8], new: u32, old: u32) {
+    use std::arch::x86_64::*;
+
+    let len = frame.len().min(from.len());
+    let chunks = len / 32;
+    if chunks > 0 {
+        let zero = _mm256_setzero_si256();
+        let new_v = _mm256_set1_epi16(new as i16);
+        let old_v = _mm256_set1_epi16(old as i16);
+        let mut dst = frame.as_mut_ptr();
+        let mut src = from.as_ptr();
+        for _ in 0..chunks {
+            // SAFETY: `chunks * 32 <= len <= frame.len()` and `from.len()`; unaligned loads/stores
+            // stay strictly inside the two disjoint slices.
+            unsafe {
+                let d = _mm256_loadu_si256(dst.cast::<__m256i>());
+                let s = _mm256_loadu_si256(src.cast::<__m256i>());
+                let d_lo = _mm256_unpacklo_epi8(d, zero);
+                let d_hi = _mm256_unpackhi_epi8(d, zero);
+                let s_lo = _mm256_unpacklo_epi8(s, zero);
+                let s_hi = _mm256_unpackhi_epi8(s, zero);
+                // Max lane value is 255 * 256 = 65280 <= u16::MAX; modular 16-bit arithmetic
+                // never overflows, and logical shift by 8 yields values in 0..=255 (<= i16::MAX).
+                let lo = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                    _mm256_mullo_epi16(d_lo, new_v),
+                    _mm256_mullo_epi16(s_lo, old_v),
+                ));
+                let hi = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                    _mm256_mullo_epi16(d_hi, new_v),
+                    _mm256_mullo_epi16(s_hi, old_v),
+                ));
+                _mm256_storeu_si256(dst.cast::<__m256i>(), _mm256_packus_epi16(lo, hi));
+                dst = dst.add(32);
+                src = src.add(32);
+            }
+        }
+    }
+    let done = chunks * 32;
+    if done < len {
+        mix_scalar(&mut frame[done..len], &from[done..len], new, old);
+    }
+}
+
+/// Strided AVX2 row loop with feature dispatch and weight broadcasts hoisted outside rows.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mix_strided_avx2(
+    frame: &mut [u8],
+    frame_stride: usize,
+    from: &[u8],
+    from_stride: usize,
+    row_bytes: usize,
+    height: usize,
+    new: u32,
+) {
+    let old = 256 - new;
+    for y in 0..height {
+        let dst_at = y * frame_stride;
+        let src_at = y * from_stride;
+        let (Some(dst_row), Some(src_row)) =
+            (frame.get_mut(dst_at..dst_at + row_bytes), from.get(src_at..src_at + row_bytes))
+        else {
+            break;
+        };
+        // SAFETY: caller guaranteed AVX2 support.
+        unsafe { mix_avx2(dst_row, src_row, new, old) };
+    }
+}
+
+/// Mixes `frame` with `from`, byte for byte: `amount` of `frame` (0 to 1), the rest
+/// of `from`. Bit-exact with `((frame * new + from * (256 - new)) >> 8)`.
+pub fn mix(frame: &mut [u8], from: &[u8], amount: f32) {
+    let len = frame.len().min(from.len());
+    let frame = &mut frame[..len];
+    let from = &from[..len];
+    let new = (amount.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if new >= 256 {
+        return;
+    }
+    if new == 0 {
+        frame.copy_from_slice(from);
+        return;
+    }
+    let old = 256 - new;
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { mix_avx2(frame, from, new, old) };
+        return;
+    }
+    mix_scalar(frame, from, new, old);
+}
+
 /// Mixes two row-strided buffers (`amount` of `frame`, the rest of `from`).
 pub fn mix_strided(
     frame: &mut [u8],
@@ -164,12 +254,47 @@ pub fn mix_strided(
     if row_bytes == 0 || height == 0 || frame_stride < row_bytes || from_stride < row_bytes {
         return;
     }
+    let new = (amount.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if new >= 256 {
+        return;
+    }
     if frame_stride == row_bytes && from_stride == row_bytes {
         let total = row_bytes.saturating_mul(height);
         if total <= frame.len() && total <= from.len() {
-            mix(&mut frame[..total], &from[..total], amount);
+            if new == 0 {
+                frame[..total].copy_from_slice(&from[..total]);
+            } else {
+                let old = 256 - new;
+                #[cfg(target_arch = "x86_64")]
+                if total >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 availability was just verified at runtime.
+                    unsafe { mix_avx2(&mut frame[..total], &from[..total], new, old) };
+                    return;
+                }
+                mix_scalar(&mut frame[..total], &from[..total], new, old);
+            }
             return;
         }
+    }
+    if new == 0 {
+        for y in 0..height {
+            let dst_at = y * frame_stride;
+            let src_at = y * from_stride;
+            let (Some(dst_row), Some(src_row)) =
+                (frame.get_mut(dst_at..dst_at + row_bytes), from.get(src_at..src_at + row_bytes))
+            else {
+                break;
+            };
+            dst_row.copy_from_slice(src_row);
+        }
+        return;
+    }
+    let old = 256 - new;
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was just verified at runtime.
+        unsafe { mix_strided_avx2(frame, frame_stride, from, from_stride, row_bytes, height, new) };
+        return;
     }
     for y in 0..height {
         let dst_at = y * frame_stride;
@@ -179,7 +304,7 @@ pub fn mix_strided(
         else {
             break;
         };
-        mix(dst_row, src_row, amount);
+        mix_scalar(dst_row, src_row, new, old);
     }
 }
 
@@ -216,11 +341,11 @@ mod tests {
     }
 
     #[test]
-    fn swar_mix_matches_scalar_across_lengths_and_weights() {
-        for len in [0usize, 1, 3, 7, 8, 15, 31, 32, 33, 63, 64, 99] {
+    fn swar_and_avx2_mix_match_scalar_across_lengths_and_weights() {
+        for len in [0usize, 1, 3, 7, 8, 15, 31, 32, 33, 47, 63, 64, 65, 95, 96, 99, 131] {
             let from: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
             let orig: Vec<u8> = (0..len).map(|i| ((i * 53 + 211) & 0xff) as u8).collect();
-            for step in [0u32, 1, 17, 64, 128, 191, 255, 256] {
+            for step in [0u32, 1, 2, 17, 64, 127, 128, 129, 191, 254, 255, 256] {
                 let amount = step as f32 / 256.0;
                 let mut got = orig.clone();
                 mix(&mut got, &from, amount);
@@ -231,8 +356,24 @@ mod tests {
                     .zip(&from)
                     .map(|(&p, &b)| ((u32::from(p) * new + u32::from(b) * old) >> 8) as u8)
                     .collect();
-                assert_eq!(got, want, "len={len} step={step}");
+                assert_eq!(got, want, "mix len={len} step={step}");
+                if (1..=255).contains(&new) {
+                    let mut scalar = orig.clone();
+                    mix_scalar(&mut scalar, &from, new, old);
+                    assert_eq!(scalar, want, "scalar len={len} step={step}");
+                }
             }
+        }
+        // Extreme byte combinations (0/255 saturation boundaries) across every weight.
+        let extreme_a = [0u8, 255, 0, 255, 1, 254, 127, 128].repeat(5);
+        let extreme_b = [0u8, 0, 255, 255, 254, 1, 128, 127].repeat(5);
+        for new in 1u32..=255 {
+            let old = 256 - new;
+            let mut got = extreme_a.clone();
+            mix(&mut got, &extreme_b, new as f32 / 256.0);
+            let mut want = extreme_a.clone();
+            mix_scalar(&mut want, &extreme_b, new, old);
+            assert_eq!(got, want, "extreme new={new}");
         }
     }
 
@@ -242,6 +383,28 @@ mod tests {
         let from = vec![0, 0, 0, 255, 100, 100, 100, 255];
         mix_strided(&mut dst, 6, &from, 4, 4, 2, 0.5);
         assert_eq!(dst, [50, 50, 50, 255, 0xAA, 0xBB, 150, 150, 150, 255, 0xCC, 0xDD]);
+
+        // Wide strided case exercising AVX2 row path + non-multiple-of-32 row_bytes + padding.
+        let (row_bytes, dst_stride, src_stride, height) = (76usize, 84usize, 80usize, 3usize);
+        let mut wide_dst = vec![0xEEu8; dst_stride * height];
+        let mut wide_src = vec![0xDDu8; src_stride * height];
+        for y in 0..height {
+            for x in 0..row_bytes {
+                wide_dst[y * dst_stride + x] = ((y * 73 + x * 19 + 5) & 0xff) as u8;
+                wide_src[y * src_stride + x] = ((y * 41 + x * 29 + 17) & 0xff) as u8;
+            }
+        }
+        let mut wide_ref = wide_dst.clone();
+        mix_strided(&mut wide_dst, dst_stride, &wide_src, src_stride, row_bytes, height, 0.375);
+        for y in 0..height {
+            mix_scalar(
+                &mut wide_ref[y * dst_stride..y * dst_stride + row_bytes],
+                &wide_src[y * src_stride..y * src_stride + row_bytes],
+                96,
+                160,
+            );
+        }
+        assert_eq!(wide_dst, wide_ref);
     }
 
     #[test]

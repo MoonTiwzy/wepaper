@@ -3,6 +3,7 @@
 //! Event handlers here only record what the compositor said. The daemon's loop
 //! looks at the records and acts, so no handler ever draws or loads anything.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -15,6 +16,7 @@ use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1,
 };
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wepaper_engine::gpu;
@@ -24,6 +26,82 @@ use super::shm::{BufferKind, BufferTag, DamageRects, SharedShmChain, ShmChain, S
 
 /// The namespace of the layer surfaces: what compositor rules match on.
 pub const NAMESPACE: &str = "wepaper";
+
+/// A 1x1 `wp_single_pixel_buffer_v1` held while a paused output is occluded.
+pub struct SinglePixelPause {
+    buffer: wl_buffer::WlBuffer,
+    generation: u32,
+    in_use: bool,
+}
+
+impl SinglePixelPause {
+    /// Returns the attached `wl_buffer`.
+    pub fn buffer(&self) -> &wl_buffer::WlBuffer {
+        &self.buffer
+    }
+
+    /// Whether the compositor has not yet released this buffer.
+    pub fn is_in_use(&self) -> bool {
+        self.in_use
+    }
+
+    /// Marks the buffer committed to a surface.
+    pub fn mark_committed(&mut self) {
+        self.in_use = true;
+    }
+
+    /// Records a `wl_buffer.release` event; returns `true` if `generation` matches.
+    pub fn on_release(&mut self, generation: u32) -> bool {
+        if generation == self.generation {
+            self.in_use = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for SinglePixelPause {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
+/// Buffer kept attached to a paused output after Tier-2 reclamation.
+pub enum PauseBacking {
+    /// Frozen `wl_shm` snapshot (visible pauses: zero flash while peeking).
+    Snapshot(ShmSnapshot),
+    /// 1x1 `wp_single_pixel_buffer_v1` (occluded/fullscreen/DPMS pauses: ~4 bytes compositor VRAM).
+    SinglePixel(SinglePixelPause),
+}
+
+impl PauseBacking {
+    /// Mapped `wl_shm` bytes owned by this pause backing (`0` for single-pixel buffers).
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Snapshot(snap) => snap.bytes(),
+            Self::SinglePixel(_) => 0,
+        }
+    }
+
+    /// Whether the compositor still holds a reference to the backing buffer.
+    pub fn is_in_use(&self) -> bool {
+        match self {
+            Self::Snapshot(snap) => snap.is_in_use(),
+            Self::SinglePixel(pixel) => pixel.is_in_use(),
+        }
+    }
+
+    /// Whether this backing is a 1x1 single-pixel buffer.
+    pub fn is_single_pixel(&self) -> bool {
+        matches!(self, Self::SinglePixel(_))
+    }
+
+    /// Whether this backing is a `wl_shm` snapshot.
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self, Self::Snapshot(_))
+    }
+}
 
 /// The layer surface on an output and what is needed to draw to it.
 pub struct Sheet {
@@ -46,8 +124,8 @@ pub struct Sheet {
     window: Option<WlEglSurface>,
     /// Double-buffered `wl_shm` pool in CPU mode.
     pub shm: Option<ShmChain>,
-    /// Single-slot `wl_shm` snapshot held while paused (GPU swapchain reclamation or CPU pause shrink).
-    pub pause_snapshot: Option<ShmSnapshot>,
+    /// Frozen snapshot or 1x1 single-pixel buffer held while paused (Tier-2 reclamation).
+    pub pause_backing: Option<PauseBacking>,
     /// Current buffer dimensions attached to the surface.
     pub buffer_size: (u32, u32),
     /// Last `wp_viewport.set_source` applied, to avoid redundant protocol calls and guarantee
@@ -100,7 +178,24 @@ impl Sheet {
     /// Bytes currently mapped in `wl_shm` pools owned by this sheet.
     pub fn shm_bytes(&self) -> u64 {
         self.shm.as_ref().map_or(0, ShmChain::bytes)
-            + self.pause_snapshot.as_ref().map_or(0, ShmSnapshot::bytes)
+            + self.pause_backing.as_ref().map_or(0, PauseBacking::bytes)
+    }
+
+    /// Whether this sheet currently displays a 1x1 `wp_single_pixel_buffer_v1` pause backing.
+    pub fn has_single_pixel_pause(&self) -> bool {
+        self.pause_backing.as_ref().is_some_and(PauseBacking::is_single_pixel)
+    }
+
+    /// Whether this sheet currently displays a `wl_shm` snapshot pause backing.
+    pub fn has_snapshot_pause(&self) -> bool {
+        self.pause_backing.as_ref().is_some_and(PauseBacking::is_snapshot)
+    }
+
+    /// Releases any paused backing buffer once the compositor has sent `wl_buffer.release`.
+    pub fn clear_idle_pause_backing(&mut self) {
+        if self.pause_backing.as_ref().is_some_and(|backing| !backing.is_in_use()) {
+            self.pause_backing = None;
+        }
     }
 
     /// Marks the full logical surface area opaque so compositors skip blending/overdraw behind it.
@@ -256,10 +351,8 @@ impl Sheet {
         }
         self.surface.commit();
         self.buffer_size = buf_size;
-        // A newly committed regular buffer supersedes any previous pause snapshot.
-        if self.pause_snapshot.as_ref().is_some_and(|snap| !snap.is_in_use()) {
-            self.pause_snapshot = None;
-        }
+        // A newly committed regular buffer supersedes any previous pause backing.
+        self.clear_idle_pause_backing();
         true
     }
 
@@ -295,7 +388,46 @@ impl Sheet {
         snapshot.mark_committed();
         self.surface.commit();
         self.buffer_size = size;
-        self.pause_snapshot = Some(snapshot);
+        self.pause_backing = Some(PauseBacking::Snapshot(snapshot));
+    }
+
+    /// Replaces any live EGL swapchain, `wl_shm` chain, or snapshot with a 1x1 opaque
+    /// `wp_single_pixel_buffer_v1` stretched to the full logical surface (~4 bytes compositor VRAM).
+    ///
+    /// Requires `self.is_configured()` and `self.has_viewport()` (attaching a 1x1 buffer without
+    /// `wp_viewporter` at `scale >= 2` would trigger `wl_surface::invalid_size`).
+    /// Strictly destroys `self.egl` and `self.window` BEFORE attaching so `egl-wayland2` removes
+    /// its `wp_linux_drm_syncobj_surface_v1` wrapper first.
+    pub fn enter_pause_single_pixel(
+        &mut self,
+        context: Option<&gpu::Context>,
+        compositor: &wl_compositor::WlCompositor,
+        queue: &QueueHandle<Display>,
+        mut pixel: SinglePixelPause,
+    ) -> bool {
+        if !self.is_configured() || !self.has_viewport() {
+            return false;
+        }
+        if let Some(context) = context {
+            let _ = context.make_current(None);
+        }
+        self.egl = None;
+        self.window = None;
+        self.shm = None;
+        self.shm_shared = false;
+        self.shown = 0;
+        self.frame_pending = false;
+
+        // `CSinglePixelBuffer` is AR24 on Hyprland: explicit opaque region avoids blending behind it.
+        self.ensure_opaque(compositor, queue);
+        self.apply_viewport((1, 1), None);
+        self.surface.attach(Some(pixel.buffer()), 0, 0);
+        self.surface.damage_buffer(0, 0, 1, 1);
+        pixel.mark_committed();
+        self.surface.commit();
+        self.buffer_size = (1, 1);
+        self.pause_backing = Some(PauseBacking::SinglePixel(pixel));
+        true
     }
 
     /// Counts a frame shown. `true` when the surface has shown so many that it is time
@@ -321,7 +453,7 @@ impl Drop for Sheet {
         self.egl = None;
         self.window = None;
         self.shm = None;
-        self.pause_snapshot = None;
+        self.pause_backing = None;
         if let Some(fractional) = &self.fractional {
             fractional.destroy();
         }
@@ -362,6 +494,8 @@ pub struct Display {
     layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
     viewporter: Option<WpViewporter>,
     fractional: Option<WpFractionalScaleManagerV1>,
+    single_pixel: Option<WpSinglePixelBufferManagerV1>,
+    next_single_pixel_gen: Cell<u32>,
     pointer: Option<wl_pointer::WlPointer>,
     /// The output the pointer is over.
     pub(super) pointer_on: Option<u32>,
@@ -390,6 +524,8 @@ impl Display {
             layer_shell,
             viewporter: globals.bind(&handle, 1..=1, ()).ok(),
             fractional: globals.bind(&handle, 1..=1, ()).ok(),
+            single_pixel: globals.bind(&handle, 1..=1, ()).ok(),
+            next_single_pixel_gen: Cell::new(1),
             pointer: None,
             pointer_on: None,
             heads: Vec::new(),
@@ -482,13 +618,30 @@ impl Display {
             egl: None,
             window: None,
             shm: None,
-            pause_snapshot: None,
+            pause_backing: None,
             buffer_size: (0, 0),
             viewport_source: None,
             opaque_size: (0, 0),
             shm_shared: false,
             shown: 0,
         });
+    }
+
+    /// Whether the compositor exposes `wp_single_pixel_buffer_v1`.
+    pub fn has_single_pixel(&self) -> bool {
+        self.single_pixel.is_some()
+    }
+
+    /// Creates a 1x1 `wp_single_pixel_buffer_v1` tagged for `head_id`.
+    pub fn create_single_pixel(&self, head_id: u32, rgba: [u32; 4]) -> Option<SinglePixelPause> {
+        let manager = self.single_pixel.as_ref()?;
+        let generation = self.next_single_pixel_gen.get();
+        let next = generation.wrapping_add(1);
+        self.next_single_pixel_gen.set(if next == 0 { 1 } else { next });
+        let tag =
+            BufferTag { owner_id: head_id, head_id, slot: 0, generation, kind: BufferKind::SinglePixel };
+        let buffer = manager.create_u32_rgba_buffer(rgba[0], rgba[1], rgba[2], rgba[3], &self.queue, tag);
+        Some(SinglePixelPause { buffer, generation, in_use: false })
     }
 
     /// Creates a single-shot `wl_shm` snapshot buffer for `head_id` if the compositor exposes `wl_shm`.
@@ -730,11 +883,20 @@ impl Dispatch<wl_buffer::WlBuffer, BufferTag> for Display {
             }
             BufferKind::Snapshot => {
                 if let Some(sheet) = state.head(tag.owner_id).and_then(|head| head.sheet.as_mut())
-                    && let Some(snapshot) = sheet.pause_snapshot.as_mut()
+                    && let Some(PauseBacking::Snapshot(snapshot)) = sheet.pause_backing.as_mut()
                     && snapshot.on_release(tag.generation)
                     && (sheet.egl.is_some() || sheet.shm.is_some() || sheet.shm_shared)
                 {
-                    sheet.pause_snapshot = None;
+                    sheet.pause_backing = None;
+                }
+            }
+            BufferKind::SinglePixel => {
+                if let Some(sheet) = state.head(tag.owner_id).and_then(|head| head.sheet.as_mut())
+                    && let Some(PauseBacking::SinglePixel(pixel)) = sheet.pause_backing.as_mut()
+                    && pixel.on_release(tag.generation)
+                    && (sheet.egl.is_some() || sheet.shm.is_some() || sheet.shm_shared)
+                {
+                    sheet.pause_backing = None;
                 }
             }
             BufferKind::Shared => {
@@ -751,6 +913,7 @@ delegate_noop!(Display: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Display: WpViewporter);
 delegate_noop!(Display: WpViewport);
 delegate_noop!(Display: WpFractionalScaleManagerV1);
+delegate_noop!(Display: WpSinglePixelBufferManagerV1);
 delegate_noop!(Display: wl_region::WlRegion);
 delegate_noop!(Display: ignore wl_surface::WlSurface);
 
@@ -808,5 +971,8 @@ mod tests {
         assert!(valid_viewport_source((1280, 720), Some((-1.0, 0.0, 100.0, 100.0))).is_none());
         assert!(valid_viewport_source((1280, 720), Some((0.0, 0.0, 0.0, 100.0))).is_none());
         assert!(valid_viewport_source((1280, 720), None).is_none());
+        // Single-pixel 1x1 pause buffers must reject any stale multi-pixel crop rect.
+        assert!(valid_viewport_source((1, 1), Some((0.0, 0.0, 1280.0, 720.0))).is_none());
+        assert!(valid_viewport_source((1, 1), None).is_none());
     }
 }

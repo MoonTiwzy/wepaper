@@ -48,6 +48,8 @@ pub enum BufferKind {
     Snapshot,
     /// A slot of a daemon-level shared `ShmChain` attached to multiple identical outputs.
     Shared,
+    /// A single-pixel pause buffer (`wp_single_pixel_buffer_v1`) held on an occluded `Sheet`.
+    SinglePixel,
 }
 
 /// User data attached to every `wl_buffer` created by `shm.rs`.
@@ -153,9 +155,9 @@ const RGB_MASK_U32: u32 = u32::from_ne_bytes([0xFF, 0xFF, 0xFF, 0x00]);
 const RGB_MASK_U64: u64 = (RGB_MASK_U32 as u64) | ((RGB_MASK_U32 as u64) << 32);
 const RGB_MASK_U128: u128 = (RGB_MASK_U64 as u128) | ((RGB_MASK_U64 as u128) << 64);
 
-/// Fast RGB-only equality check across two equal-length slices of `XRGB8888` pixels (`len % 4 == 0`).
+/// Fast portable RGB-only equality check across two equal-length slices of `XRGB8888` pixels (`len % 4 == 0`).
 #[inline]
-fn spans_equal_rgb(a: &[u8], b: &[u8]) -> bool {
+fn spans_equal_rgb_scalar(a: &[u8], b: &[u8]) -> bool {
     debug_assert_eq!(a.len(), b.len());
     let (a16, a_rem) = a.as_chunks::<16>();
     let (b16, b_rem) = b.as_chunks::<16>();
@@ -178,11 +180,306 @@ fn spans_equal_rgb(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+#[inline]
+fn tile_equal_rgb_256_scalar(a: &[u8; 256], b: &[u8; 256]) -> bool {
+    spans_equal_rgb_scalar(a, b)
+}
+
+/// Branchless AVX2 RGB-only equality check across a full 64-pixel tile row (256 bytes).
+///
+/// # Safety
+/// Caller must ensure AVX2 is available on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tile_equal_rgb_256_avx2(a: &[u8; 256], b: &[u8; 256]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_testz_si256, _mm256_xor_si256,
+    };
+    let mask = _mm256_set1_epi32(RGB_MASK_U32 as i32);
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    // SAFETY: `a` and `b` are 256-byte arrays, so unaligned 32-byte loads at offsets
+    // `0, 32, ..., 224` are strictly in-bounds; AVX2 is guaranteed by `target_feature`.
+    unsafe {
+        let d0 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.cast::<__m256i>()),
+            _mm256_loadu_si256(pb.cast::<__m256i>()),
+        );
+        let d1 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(32).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(32).cast::<__m256i>()),
+        );
+        let d2 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(64).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(64).cast::<__m256i>()),
+        );
+        let d3 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(96).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(96).cast::<__m256i>()),
+        );
+        let d4 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(128).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(128).cast::<__m256i>()),
+        );
+        let d5 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(160).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(160).cast::<__m256i>()),
+        );
+        let d6 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(192).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(192).cast::<__m256i>()),
+        );
+        let d7 = _mm256_xor_si256(
+            _mm256_loadu_si256(pa.add(224).cast::<__m256i>()),
+            _mm256_loadu_si256(pb.add(224).cast::<__m256i>()),
+        );
+        let lo = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        let hi = _mm256_or_si256(_mm256_or_si256(d4, d5), _mm256_or_si256(d6, d7));
+        _mm256_testz_si256(_mm256_or_si256(lo, hi), mask) != 0
+    }
+}
+
+/// 4x-unrolled AVX2 RGB-only equality check across two equal-length slices of `XRGB8888` pixels.
+///
+/// # Safety
+/// Caller must ensure AVX2 is available on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn spans_equal_rgb_avx2(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_testz_si256, _mm256_xor_si256,
+    };
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len().min(b.len());
+    let mask = _mm256_set1_epi32(RGB_MASK_U32 as i32);
+    let mut off = 0usize;
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    while off + 128 <= len {
+        // SAFETY: `off + 128 <= len <= a.len().min(b.len())`, so all four unaligned 32-byte
+        // loads on `pa` and `pb` are strictly in-bounds; AVX2 is guaranteed by `target_feature`.
+        let equal = unsafe {
+            let d0 = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(off).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(off).cast::<__m256i>()),
+            );
+            let d1 = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(off + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(off + 32).cast::<__m256i>()),
+            );
+            let d2 = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(off + 64).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(off + 64).cast::<__m256i>()),
+            );
+            let d3 = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(off + 96).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(off + 96).cast::<__m256i>()),
+            );
+            let acc = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            _mm256_testz_si256(acc, mask) != 0
+        };
+        if !equal {
+            return false;
+        }
+        off += 128;
+    }
+
+    while off + 32 <= len {
+        // SAFETY: `off + 32 <= len <= a.len().min(b.len())`, so both unaligned 32-byte loads
+        // are strictly in-bounds; AVX2 is guaranteed by `target_feature`.
+        let equal = unsafe {
+            let d = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(off).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(off).cast::<__m256i>()),
+            );
+            _mm256_testz_si256(d, mask) != 0
+        };
+        if !equal {
+            return false;
+        }
+        off += 32;
+    }
+
+    spans_equal_rgb_scalar(&a[off..len], &b[off..len])
+}
+
+#[inline]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Shared tile-strip diff body instantiated with direct calls so AVX2 intrinsics inline cleanly.
+macro_rules! diff_xrgb_body {
+    ($prev:expr, $curr:expr, $width:expr, $height:expr, $stride:expr, $start_y:expr, $spans_eq:expr, $tile256_eq:expr) => {{
+        let mut damage = DamageRects::empty();
+        let row_bytes = $width as usize * 4;
+        if $width == 0 || $height == 0 || $stride < row_bytes {
+            return damage;
+        }
+        let needed = ($height as usize - 1) * $stride + row_bytes;
+        if $prev.len() < needed || $curr.len() < needed {
+            return DamageRects::full($width, $height);
+        }
+        let tiles_x = $width.div_ceil(TILE) as usize;
+        // Fixed stack bitset covering up to 16384 px wide (256 tiles of 64 px).
+        let mut dirty_cols = [false; 256];
+        let track_cols = tiles_x <= dirty_cols.len();
+        let first_ty = $start_y / TILE;
+        let tiles_y = $height.div_ceil(TILE);
+
+        for ty in first_ty..tiles_y {
+            let y0 = (ty * TILE).max($start_y);
+            let y1 = ((ty + 1) * TILE).min($height);
+            let mut strip_min_y = u32::MAX;
+            let mut strip_max_y = 0u32;
+            let mut dirty_count = 0usize;
+
+            if track_cols {
+                dirty_cols[..tiles_x].fill(false);
+            }
+
+            for y in y0..y1 {
+                let off = y as usize * $stride;
+                let p_row = &$prev[off..off + row_bytes];
+                let c_row = &$curr[off..off + row_bytes];
+                if $spans_eq(p_row, c_row) {
+                    continue;
+                }
+                if strip_min_y == u32::MAX {
+                    strip_min_y = y;
+                }
+                strip_max_y = y;
+
+                if track_cols {
+                    for (tx, dirty) in dirty_cols[..tiles_x].iter_mut().enumerate() {
+                        if *dirty {
+                            continue;
+                        }
+                        let bx0 = tx * (TILE as usize * 4);
+                        let bx1 = (bx0 + TILE as usize * 4).min(row_bytes);
+                        let same = if bx1 - bx0 == 256 {
+                            let pa: &[u8; 256] = p_row[bx0..bx1].try_into().expect("256-byte tile");
+                            let ca: &[u8; 256] = c_row[bx0..bx1].try_into().expect("256-byte tile");
+                            $tile256_eq(pa, ca)
+                        } else {
+                            $spans_eq(&p_row[bx0..bx1], &c_row[bx0..bx1])
+                        };
+                        if !same {
+                            *dirty = true;
+                            dirty_count += 1;
+                        }
+                    }
+                    if dirty_count == tiles_x {
+                        // Every tile column in this strip is already dirty: reverse-scan for exact `strip_max_y`.
+                        for ry in (y + 1..y1).rev() {
+                            let roff = ry as usize * $stride;
+                            if !$spans_eq(&$prev[roff..roff + row_bytes], &$curr[roff..roff + row_bytes]) {
+                                strip_max_y = ry;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    for ry in (y + 1..y1).rev() {
+                        let roff = ry as usize * $stride;
+                        if !$spans_eq(&$prev[roff..roff + row_bytes], &$curr[roff..roff + row_bytes]) {
+                            strip_max_y = ry;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if strip_min_y == u32::MAX {
+                continue;
+            }
+            let rect_y = strip_min_y as i32;
+            let rect_h = (strip_max_y - strip_min_y + 1) as i32;
+            if !track_cols {
+                damage.push(Rect { x: 0, y: rect_y, width: $width as i32, height: rect_h });
+                continue;
+            }
+            let mut tx = 0;
+            while tx < tiles_x {
+                if !dirty_cols[tx] {
+                    tx += 1;
+                    continue;
+                }
+                let start = tx;
+                while tx < tiles_x && dirty_cols[tx] {
+                    tx += 1;
+                }
+                let x0 = (start as u32 * TILE) as i32;
+                let x1 = ((tx as u32 * TILE).min($width)) as i32;
+                damage.push(Rect { x: x0, y: rect_y, width: x1 - x0, height: rect_h });
+            }
+        }
+        damage
+    }};
+}
+
+fn diff_xrgb_from_scalar(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    start_y: u32,
+) -> DamageRects {
+    diff_xrgb_body!(
+        prev,
+        curr,
+        width,
+        height,
+        stride,
+        start_y,
+        spans_equal_rgb_scalar,
+        tile_equal_rgb_256_scalar
+    )
+}
+
+/// # Safety
+/// Caller must ensure AVX2 is available on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_xrgb_from_avx2(
+    prev: &[u8],
+    curr: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    start_y: u32,
+) -> DamageRects {
+    // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]` on this function.
+    unsafe {
+        diff_xrgb_body!(
+            prev,
+            curr,
+            width,
+            height,
+            stride,
+            start_y,
+            spans_equal_rgb_avx2,
+            tile_equal_rgb_256_avx2
+        )
+    }
+}
+
 /// Computes minimal `64x64`-tile damage rectangles between `prev` and `curr` starting at `start_y`.
 ///
 /// Both buffers are top-down `XRGB8888` with byte stride `stride` (`>= width * 4`).
 pub fn diff_xrgb(prev: &[u8], curr: &[u8], width: u32, height: u32, stride: usize) -> DamageRects {
-    diff_xrgb_from(prev, curr, width, height, stride, 0)
+    diff_xrgb_from(prev, curr, width, height, stride, 0, has_avx2())
 }
 
 fn diff_xrgb_from(
@@ -192,83 +489,99 @@ fn diff_xrgb_from(
     height: u32,
     stride: usize,
     start_y: u32,
+    use_avx2: bool,
 ) -> DamageRects {
-    let mut damage = DamageRects::empty();
-    let row_bytes = width as usize * 4;
-    if width == 0 || height == 0 || stride < row_bytes {
-        return damage;
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: `use_avx2` was verified via `is_x86_feature_detected!("avx2")`.
+        return unsafe { diff_xrgb_from_avx2(prev, curr, width, height, stride, start_y) };
     }
-    let needed = (height as usize - 1) * stride + row_bytes;
-    if prev.len() < needed || curr.len() < needed {
-        return DamageRects::full(width, height);
-    }
-    let tiles_x = width.div_ceil(TILE) as usize;
-    // Fixed stack bitset covering up to 16384 px wide (256 tiles of 64 px).
-    let mut dirty_cols = [false; 256];
-    let first_ty = start_y / TILE;
-    let tiles_y = height.div_ceil(TILE);
+    let _ = use_avx2;
+    diff_xrgb_from_scalar(prev, curr, width, height, stride, start_y)
+}
 
-    for ty in first_ty..tiles_y {
-        let y0 = (ty * TILE).max(start_y);
-        let y1 = ((ty + 1) * TILE).min(height);
-        let mut strip_min_y = u32::MAX;
-        let mut strip_max_y = 0u32;
-
-        if tiles_x <= dirty_cols.len() {
-            dirty_cols[..tiles_x].fill(false);
-        }
-
-        for y in y0..y1 {
-            let off = y as usize * stride;
-            let p_row = &prev[off..off + row_bytes];
-            let c_row = &curr[off..off + row_bytes];
-            if spans_equal_rgb(p_row, c_row) {
-                continue;
-            }
-            if strip_min_y == u32::MAX {
-                strip_min_y = y;
-            }
-            strip_max_y = y;
-
-            if tiles_x <= dirty_cols.len() {
-                for (tx, dirty) in dirty_cols[..tiles_x].iter_mut().enumerate() {
-                    if *dirty {
-                        continue;
-                    }
-                    let bx0 = tx * (TILE as usize * 4);
-                    let bx1 = (bx0 + TILE as usize * 4).min(row_bytes);
-                    if !spans_equal_rgb(&p_row[bx0..bx1], &c_row[bx0..bx1]) {
-                        *dirty = true;
-                    }
-                }
-            }
-        }
-
-        if strip_min_y == u32::MAX {
-            continue;
-        }
-        let rect_y = strip_min_y as i32;
-        let rect_h = (strip_max_y - strip_min_y + 1) as i32;
-        if tiles_x > dirty_cols.len() {
-            damage.push(Rect { x: 0, y: rect_y, width: width as i32, height: rect_h });
-            continue;
-        }
-        let mut tx = 0;
-        while tx < tiles_x {
-            if !dirty_cols[tx] {
-                tx += 1;
-                continue;
-            }
-            let start = tx;
-            while tx < tiles_x && dirty_cols[tx] {
-                tx += 1;
-            }
-            let x0 = (start as u32 * TILE) as i32;
-            let x1 = ((tx as u32 * TILE).min(width)) as i32;
-            damage.push(Rect { x: x0, y: rect_y, width: x1 - x0, height: rect_h });
+fn find_first_diff_flipped_scalar(
+    src_bottom_up: &[u8],
+    src_stride: usize,
+    prev: &[u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    h: usize,
+) -> Option<usize> {
+    for y in 0..h {
+        let src_y = h - 1 - y;
+        let s = &src_bottom_up[src_y * src_stride..src_y * src_stride + row_bytes];
+        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
+        if !spans_equal_rgb_scalar(s, p) {
+            return Some(y);
         }
     }
-    damage
+    None
+}
+
+/// # Safety
+/// Caller must ensure AVX2 is available on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_first_diff_flipped_avx2(
+    src_bottom_up: &[u8],
+    src_stride: usize,
+    prev: &[u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    h: usize,
+) -> Option<usize> {
+    for y in 0..h {
+        let src_y = h - 1 - y;
+        let s = &src_bottom_up[src_y * src_stride..src_y * src_stride + row_bytes];
+        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
+        // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]` on this function.
+        if !unsafe { spans_equal_rgb_avx2(s, p) } {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn find_first_diff_top_down_scalar(
+    src: &[u8],
+    src_stride: usize,
+    prev: &[u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    h: usize,
+) -> Option<usize> {
+    for y in 0..h {
+        let s = &src[y * src_stride..y * src_stride + row_bytes];
+        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
+        if !spans_equal_rgb_scalar(s, p) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// # Safety
+/// Caller must ensure AVX2 is available on the current CPU.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_first_diff_top_down_avx2(
+    src: &[u8],
+    src_stride: usize,
+    prev: &[u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    h: usize,
+) -> Option<usize> {
+    for y in 0..h {
+        let s = &src[y * src_stride..y * src_stride + row_bytes];
+        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
+        // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]` on this function.
+        if !unsafe { spans_equal_rgb_avx2(s, p) } {
+            return Some(y);
+        }
+    }
+    None
 }
 
 /// Fused bottom-up GL readback -> top-down `XRGB8888` copy + dirty-region diff.
@@ -299,17 +612,21 @@ pub fn flip_and_diff_bgra(
         return DamageRects::full(width, height);
     };
 
+    let use_avx2 = has_avx2();
     // Pass 1: find first differing row without touching `dst`.
-    let mut first_diff = None;
-    for y in 0..h {
-        let src_y = h - 1 - y;
-        let s = &src_bottom_up[src_y * src_stride..src_y * src_stride + row_bytes];
-        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
-        if !spans_equal_rgb(s, p) {
-            first_diff = Some(y);
-            break;
+    let first_diff = {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `use_avx2` was verified via `is_x86_feature_detected!("avx2")`.
+            unsafe { find_first_diff_flipped_avx2(src_bottom_up, src_stride, prev, dst_stride, row_bytes, h) }
+        } else {
+            find_first_diff_flipped_scalar(src_bottom_up, src_stride, prev, dst_stride, row_bytes, h)
         }
-    }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            find_first_diff_flipped_scalar(src_bottom_up, src_stride, prev, dst_stride, row_bytes, h)
+        }
+    };
     let Some(y_first) = first_diff else {
         return DamageRects::empty();
     };
@@ -325,7 +642,7 @@ pub fn flip_and_diff_bgra(
         let d = &mut dst[y * dst_stride..y * dst_stride + row_bytes];
         d.copy_from_slice(s);
     }
-    diff_xrgb_from(prev, dst, width, height, dst_stride, y_first as u32)
+    diff_xrgb_from(prev, dst, width, height, dst_stride, y_first as u32, use_avx2)
 }
 
 /// Top-down `XRGB8888`/`bgr0` copy + dirty-region diff (skips writing `dst` when identical).
@@ -357,15 +674,20 @@ pub fn copy_and_diff_xrgb(
         return DamageRects::full(width, height);
     };
 
-    let mut first_diff = None;
-    for y in 0..h {
-        let s = &src[y * src_stride..y * src_stride + row_bytes];
-        let p = &prev[y * dst_stride..y * dst_stride + row_bytes];
-        if !spans_equal_rgb(s, p) {
-            first_diff = Some(y);
-            break;
+    let use_avx2 = has_avx2();
+    let first_diff = {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `use_avx2` was verified via `is_x86_feature_detected!("avx2")`.
+            unsafe { find_first_diff_top_down_avx2(src, src_stride, prev, dst_stride, row_bytes, h) }
+        } else {
+            find_first_diff_top_down_scalar(src, src_stride, prev, dst_stride, row_bytes, h)
         }
-    }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            find_first_diff_top_down_scalar(src, src_stride, prev, dst_stride, row_bytes, h)
+        }
+    };
     let Some(y_first) = first_diff else {
         return DamageRects::empty();
     };
@@ -385,7 +707,7 @@ pub fn copy_and_diff_xrgb(
             d.copy_from_slice(s);
         }
     }
-    diff_xrgb_from(prev, dst, width, height, dst_stride, y_first as u32)
+    diff_xrgb_from(prev, dst, width, height, dst_stride, y_first as u32, use_avx2)
 }
 
 /// An anonymous shared memory mapping backed by `memfd_create`.
@@ -1072,5 +1394,130 @@ mod tests {
         assert!(pool.as_slice().iter().all(|&b| b == 0));
         pool.as_mut_slice()[123] = 0xAB;
         assert_eq!(pool.as_slice()[123], 0xAB);
+    }
+
+    #[test]
+    fn double_buffered_mmap_slots_are_both_64_byte_aligned() {
+        for (w, h) in [(1u32, 1u32), (17, 9), (65, 65), (1280, 720), (1366, 768), (1920, 1080)] {
+            let stride = aligned_stride(w);
+            let slot_bytes = stride * h as usize;
+            let mut pool = MmapPool::new(slot_bytes * 2).expect("memfd allocation");
+            let (slot0, slot1) = pool.as_mut_slice().split_at_mut(slot_bytes);
+            assert_eq!(stride % 64, 0, "stride alignment for {w}x{h}");
+            assert_eq!(slot_bytes % 64, 0, "slot_bytes alignment for {w}x{h}");
+            assert_eq!(slot0.as_ptr() as usize % 64, 0, "slot 0 ptr alignment for {w}x{h}");
+            assert_eq!(slot1.as_ptr() as usize % 64, 0, "slot 1 ptr alignment for {w}x{h}");
+            assert_eq!(slot0.len(), slot_bytes);
+            assert_eq!(slot1.len(), slot_bytes);
+        }
+    }
+
+    #[test]
+    fn full_strip_reverse_scan_preserves_exact_strip_bounds() {
+        // Every column in strip 0 (rows 0..64) differs at row 5, and row 40 also differs,
+        // while rows 41..64 match: reverse-scan must stop at exact y=40.
+        let (w, h) = (192, 128);
+        let stride = aligned_stride(w);
+        let a = vec![0u8; stride * h as usize];
+        let mut b = a.clone();
+        for tx in 0..3u32 {
+            pixel_at(&mut b, stride, tx * 64 + 7, 5, [1, 2, 3, 255]);
+        }
+        pixel_at(&mut b, stride, 130, 40, [4, 5, 6, 255]);
+        // Strip 1: all columns differ at row 64 and nothing differs in 65..128 -> height must be 1.
+        for tx in 0..3u32 {
+            pixel_at(&mut b, stride, tx * 64, 64, [9, 8, 7, 255]);
+        }
+        let damage = diff_xrgb(&a, &b, w, h, stride);
+        assert_eq!(
+            damage.as_slice(),
+            &[Rect { x: 0, y: 5, width: 192, height: 36 }, Rect { x: 0, y: 64, width: 192, height: 1 }]
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_diff_and_spans_equal_match_scalar_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Exhaustively test every byte position (including alpha-only diffs) across edge pixel counts.
+        for pixels in [0usize, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 97, 128] {
+            let len = pixels * 4;
+            let a: Vec<u8> = (0..len).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+            let mut b = a.clone();
+            // Flip all alpha bytes: both scalar and AVX2 must treat them as equal.
+            for px in b.as_chunks_mut::<4>().0 {
+                px[3] ^= 0xFF;
+            }
+            // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+            let eq_avx2 = unsafe { spans_equal_rgb_avx2(&a, &b) };
+            assert_eq!(eq_avx2, spans_equal_rgb_scalar(&a, &b));
+            assert!(eq_avx2);
+            if pixels == 64 {
+                let a256: &[u8; 256] = a.as_slice().try_into().unwrap();
+                let b256: &[u8; 256] = b.as_slice().try_into().unwrap();
+                // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+                assert!(unsafe { tile_equal_rgb_256_avx2(a256, b256) });
+            }
+            // Flip each RGB byte individually at boundary positions.
+            for byte_idx in (0..len).filter(|i| i % 4 != 3) {
+                if pixels > 33 && byte_idx > 16 && byte_idx + 16 < len && byte_idx % 13 != 0 {
+                    continue;
+                }
+                b[byte_idx] ^= 0x01;
+                let s = spans_equal_rgb_scalar(&a, &b);
+                // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+                let v = unsafe { spans_equal_rgb_avx2(&a, &b) };
+                assert_eq!(v, s, "pixels={pixels} byte_idx={byte_idx}");
+                assert!(!v);
+                if pixels == 64 {
+                    let a256: &[u8; 256] = a.as_slice().try_into().unwrap();
+                    let b256: &[u8; 256] = b.as_slice().try_into().unwrap();
+                    // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+                    assert!(!unsafe { tile_equal_rgb_256_avx2(a256, b256) });
+                }
+                b[byte_idx] ^= 0x01;
+            }
+        }
+
+        // Compare full `diff_xrgb_from_avx2` vs `diff_xrgb_from_scalar` across widths, start_y, and patterns.
+        for (w, h) in [(1u32, 1u32), (17, 65), (64, 64), (65, 130), (192, 129), (300, 140)] {
+            let stride = aligned_stride(w);
+            let a: Vec<u8> = (0..stride * h as usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            for pattern in 0..4u32 {
+                let mut b = a.clone();
+                // Alpha noise everywhere must produce identical empty/partial rects.
+                for y in 0..h {
+                    for x in 0..w {
+                        b[y as usize * stride + x as usize * 4 + 3] ^= 0xA5;
+                    }
+                }
+                match pattern {
+                    0 => {} // identical RGB
+                    1 => pixel_at(&mut b, stride, w - 1, h - 1, [1, 2, 3, 0]),
+                    2 => {
+                        // Partial strip + full strip
+                        pixel_at(&mut b, stride, 0, 0, [9, 9, 9, 0]);
+                        for tx in 0..w.div_ceil(TILE) {
+                            let x = (tx * TILE).min(w - 1);
+                            pixel_at(&mut b, stride, x, (h / 2).min(h - 1), [5, 6, 7, 0]);
+                        }
+                    }
+                    _ => {
+                        // Sparse multi-tile motion
+                        for i in 0..10u32 {
+                            pixel_at(&mut b, stride, (i * 37) % w, (i * 19) % h, [i as u8, 42, 99, 0]);
+                        }
+                    }
+                }
+                for start_y in [0, h / 2, h.saturating_sub(1)] {
+                    let want = diff_xrgb_from_scalar(&a, &b, w, h, stride, start_y);
+                    // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+                    let got = unsafe { diff_xrgb_from_avx2(&a, &b, w, h, stride, start_y) };
+                    assert_eq!(got, want, "w={w} h={h} pattern={pattern} start_y={start_y}");
+                }
+            }
+        }
     }
 }

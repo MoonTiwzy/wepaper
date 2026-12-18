@@ -168,6 +168,7 @@ impl Target {
     /// Fills the target with `color`.
     pub fn clear(&self, color: [f32; 4]) {
         self.bind();
+        self.gl.set_scissor(None);
         // SAFETY: plain state and a clear on the framebuffer bound above.
         unsafe {
             self.gl.raw().clear_color(color[0], color[1], color[2], color[3]);
@@ -274,15 +275,75 @@ impl Target {
                 glow::PixelPackData::Slice(Some(&mut rgba_scratch[..rgba_len])),
             );
         }
-        let rgb_len = width * height * 3;
-        rgb_out.clear();
-        rgb_out.reserve(rgb_len);
-        let row_rgba = width * 4;
-        for row in rgba_scratch[..rgba_len].chunks_exact(row_rgba).rev() {
-            for px in row.as_chunks::<4>().0 {
-                rgb_out.extend_from_slice(&px[..3]);
-            }
+        pack_rgba_bottom_up_to_rgb(&rgba_scratch[..rgba_len], width, height, rgb_out);
+    }
+}
+
+/// Converts bottom-up tightly packed RGBA rows into top-down tightly packed RGB in `rgb_out`.
+fn pack_rgba_bottom_up_to_rgb(rgba: &[u8], width: usize, height: usize, rgb_out: &mut Vec<u8>) {
+    let row_rgba = width * 4;
+    let row_rgb = width * 3;
+    rgb_out.resize(height * row_rgb, 0);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    for (src_row, dst_row) in rgba.chunks_exact(row_rgba).rev().zip(rgb_out.chunks_exact_mut(row_rgb)) {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: runtime `is_x86_feature_detected!("avx2")` succeeded above;
+            // `src_row.len() == width * 4` and `dst_row.len() == width * 3`.
+            unsafe { pack_rgba_to_rgb_row_avx2(src_row, dst_row) };
+            continue;
         }
+        pack_rgba_to_rgb_row_scalar(src_row, dst_row);
+    }
+}
+
+fn pack_rgba_to_rgb_row_scalar(src: &[u8], dst: &mut [u8]) {
+    for (px, out) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
+        out.copy_from_slice(&px[..3]);
+    }
+}
+
+/// Strips every 4th (alpha) byte from `src` (`width * 4` bytes) into `dst` (`width * 3` bytes)
+/// using AVX2 `vpshufb`, 8 pixels (32B -> 24B) per iteration with exact 16B + 8B stores.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the current CPU and `src.len() / 4 == dst.len() / 3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_rgba_to_rgb_row_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        _mm_or_si128, _mm_slli_si128, _mm_srli_si128, _mm_storel_epi64, _mm_storeu_si128,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_setr_epi8,
+        _mm256_shuffle_epi8,
+    };
+    let pixels = src.len() / 4;
+    debug_assert_eq!(dst.len(), pixels * 3);
+    let shuf = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1,
+        -1, -1, -1,
+    );
+    let chunks = pixels / 8;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for i in 0..chunks {
+        // SAFETY: `i < pixels / 8` guarantees `i * 32 + 32 <= src.len()` and `i * 24 + 24 <= dst.len()`.
+        // Writes strictly 16 + 8 = 24 bytes with zero over-read or over-write.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(i * 32).cast());
+            let packed = _mm256_shuffle_epi8(v, shuf);
+            let lo = _mm256_castsi256_si128(packed);
+            let hi = _mm256_extracti128_si256::<1>(packed);
+            let out0 = _mm_or_si128(lo, _mm_slli_si128::<12>(hi));
+            let out1 = _mm_srli_si128::<4>(hi);
+            let out = dst_ptr.add(i * 24);
+            _mm_storeu_si128(out.cast(), out0);
+            _mm_storel_epi64(out.add(16).cast(), out1);
+        }
+    }
+    let done = chunks * 8;
+    if done < pixels {
+        pack_rgba_to_rgb_row_scalar(&src[done * 4..], &mut dst[done * 3..]);
     }
 }
 
@@ -398,6 +459,7 @@ impl TargetPool {
 
     /// Takes a target back for others to use.
     pub fn give(&mut self, mut target: Target) {
+        target.texture.set_repeat(false);
         target.idle_since = self.frame;
         self.lent = self.lent.saturating_sub(1);
         self.free.push(target);
@@ -437,7 +499,7 @@ impl TargetPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUCKETS, bucket_side};
+    use super::{BUCKETS, bucket_side, pack_rgba_bottom_up_to_rgb, pack_rgba_to_rgb_row_scalar};
 
     #[test]
     fn bucket_side_hits_standard_resolutions_and_caps() {
@@ -464,6 +526,38 @@ mod tests {
             assert!(bucket <= pixels);
             assert!(bucket <= 4096);
             prev = bucket;
+        }
+    }
+
+    #[test]
+    fn pack_rgba_bottom_up_to_rgb_matches_scalar_across_widths() {
+        for &width in &[1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 480] {
+            let height = 3;
+            let src: Vec<u8> = (0..width * height * 4).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let mut expected = vec![0u8; width * height * 3];
+            for (s, d) in src.chunks_exact(width * 4).rev().zip(expected.chunks_exact_mut(width * 3)) {
+                pack_rgba_to_rgb_row_scalar(s, d);
+            }
+            let mut actual = vec![0xAAu8; 17];
+            pack_rgba_bottom_up_to_rgb(&src, width, height, &mut actual);
+            assert_eq!(actual, expected, "mismatch at width={width}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pack_rgba_to_rgb_avx2_bit_exact_with_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for width in 0..=131usize {
+            let src: Vec<u8> = (0..width * 4).map(|i| ((i * 131 + 7) & 0xFF) as u8).collect();
+            let mut scalar = vec![0x5Au8; width * 3];
+            let mut simd = vec![0xA5u8; width * 3];
+            pack_rgba_to_rgb_row_scalar(&src, &mut scalar);
+            // SAFETY: AVX2 support was checked right above and slice lengths match `width`.
+            unsafe { super::pack_rgba_to_rgb_row_avx2(&src, &mut simd) };
+            assert_eq!(simd, scalar, "AVX2 mismatch at width={width}");
         }
     }
 }

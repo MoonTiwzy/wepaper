@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use glow::HasContext;
 
+use super::Target;
+
 /// Something the GPU or its driver refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuError(pub String);
@@ -37,6 +39,8 @@ pub struct Caps {
     pub max_texture_size: u32,
     /// Shaders without a `#version` compile with HLSL's implicit conversions allowed.
     pub lenient_shaders: bool,
+    /// `glCopyImageSubData` is available (OpenGL 4.3+ or `GL_ARB_copy_image`).
+    pub copy_image: bool,
 }
 
 /// Whether a GL `RENDERER` string names a software rasteriser.
@@ -102,6 +106,7 @@ struct State {
     blend: Option<Blend>,
     depth: Option<Depth>,
     cull: Option<bool>,
+    scissor: Option<Option<[i32; 4]>>,
     framebuffer: Option<Option<glow::Framebuffer>>,
     viewport: (i32, i32),
 }
@@ -153,7 +158,11 @@ impl Gl {
             let vendor = raw.get_parameter_string(glow::VENDOR);
             let renderer = raw.get_parameter_string(glow::RENDERER);
             let version = raw.get_parameter_string(glow::VERSION);
+            let gl_version = raw.version();
             let software = is_software_renderer(&renderer);
+            let copy_image = ((!gl_version.is_embedded && (gl_version.major, gl_version.minor) >= (4, 3))
+                || extensions.contains("GL_ARB_copy_image"))
+                && !loader(c"glCopyImageSubData").is_null();
             Caps {
                 // NVIDIA's compiler, given no #version in a compatibility context, takes
                 // HLSL's implicit conversions with a warning instead of an error.
@@ -166,6 +175,7 @@ impl Gl {
                 program_binary: extensions.contains("GL_ARB_get_program_binary")
                     && raw.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) > 0,
                 max_texture_size: raw.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32,
+                copy_image,
             }
         };
         Self(Rc::new(Shared {
@@ -280,6 +290,30 @@ impl Gl {
         }
     }
 
+    /// Restricts subsequent draws to pixel rectangle `[x0, y0, x1, y1]` (GL bottom-left
+    /// origin, exclusive upper bounds), or disables `GL_SCISSOR_TEST` when `None`.
+    pub fn set_scissor(&self, rect: Option<[i32; 4]>) {
+        let mut state = self.0.state.borrow_mut();
+        if state.scissor == Some(rect) {
+            return;
+        }
+        let was_enabled = matches!(state.scissor, Some(Some(_)));
+        state.scissor = Some(rect);
+        let gl = &self.0.raw;
+        // SAFETY: plain state changes on the current context.
+        unsafe {
+            match rect {
+                Some([x0, y0, x1, y1]) => {
+                    if !was_enabled {
+                        gl.enable(glow::SCISSOR_TEST);
+                    }
+                    gl.scissor(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
+                }
+                None => gl.disable(glow::SCISSOR_TEST),
+            }
+        }
+    }
+
     /// Copies the picture of one framebuffer onto another (`None`: the current
     /// surface), scaled when their sizes differ.
     pub fn copy_framebuffer(
@@ -289,6 +323,7 @@ impl Gl {
         to: Option<glow::Framebuffer>,
         to_size: (u32, u32),
     ) {
+        self.set_scissor(None);
         let filter = if from_size == to_size { glow::NEAREST } else { glow::LINEAR };
         // SAFETY: both framebuffers are alive (or the surface's), and the rectangles are their sizes.
         unsafe {
@@ -309,6 +344,76 @@ impl Gl {
             );
         }
         self.surface_changed();
+    }
+
+    /// Copies pixel sub-rectangle `rect = [x0, y0, x1, y1]` (GL bottom-left origin,
+    /// exclusive upper bounds) 1:1 from `from` to `to` (`None`: the current surface).
+    pub fn copy_framebuffer_rect(
+        &self,
+        from: Option<glow::Framebuffer>,
+        to: Option<glow::Framebuffer>,
+        rect: [i32; 4],
+    ) {
+        let [x0, y0, x1, y1] = rect;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.set_scissor(None);
+        // SAFETY: both framebuffers are alive (or the surface's) and `rect` is non-empty.
+        unsafe {
+            let gl = &self.0.raw;
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, from);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, to);
+            gl.blit_framebuffer(x0, y0, x1, y1, x0, y0, x1, y1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        }
+        self.surface_changed();
+    }
+
+    /// Copies pixel sub-rectangle `rect = [x0, y0, x1, y1]` (GL bottom-left origin,
+    /// exclusive upper bounds) from `src` to the same coordinates in `dst`.
+    ///
+    /// Uses `glCopyImageSubData` when supported and both targets share a texture format
+    /// (avoiding framebuffer rebinds); falls back to [`copy_framebuffer_rect`](Self::copy_framebuffer_rect).
+    pub fn copy_target_subrect(&self, src: &Target, dst: &Target, rect: [i32; 4]) {
+        if src.texture.raw() == dst.texture.raw() {
+            return;
+        }
+        let max_w = src.width().min(dst.width()) as i32;
+        let max_h = src.height().min(dst.height()) as i32;
+        let x0 = rect[0].clamp(0, max_w);
+        let y0 = rect[1].clamp(0, max_h);
+        let x1 = rect[2].clamp(x0, max_w);
+        let y1 = rect[3].clamp(y0, max_h);
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if self.0.caps.copy_image && src.texture.format == dst.texture.format {
+            // SAFETY: `copy_image` verified OpenGL 4.3+ / `GL_ARB_copy_image` and a non-null
+            // `glCopyImageSubData` pointer; both textures share a format and `[x0..x1, y0..y1]`
+            // is clamped inside both level-0 bounds.
+            unsafe {
+                self.0.raw.copy_image_sub_data(
+                    src.texture.raw(),
+                    glow::TEXTURE_2D,
+                    0,
+                    x0,
+                    y0,
+                    0,
+                    dst.texture.raw(),
+                    glow::TEXTURE_2D,
+                    0,
+                    x0,
+                    y0,
+                    0,
+                    w,
+                    h,
+                    1,
+                );
+            }
+        } else {
+            self.copy_framebuffer_rect(Some(src.framebuffer()), Some(dst.framebuffer()), [x0, y0, x1, y1]);
+        }
     }
 
     /// Sends everything drawn so far to the GPU and sleeps until it is done.
@@ -426,6 +531,7 @@ impl Gl {
 
     /// Fills whatever is bound with `color` and resets its depth to the farthest.
     pub fn clear_with_depth(&self, color: [f32; 4]) {
+        self.set_scissor(None);
         // Depth is only cleared where it may be written.
         let depth = self.0.state.borrow().depth.unwrap_or_default();
         self.set_depth(Depth { test: depth.test, write: true });

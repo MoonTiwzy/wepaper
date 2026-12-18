@@ -19,8 +19,8 @@ use crate::read::{
 };
 use crate::video::{SharedVideo, VideoHub};
 
-/// Minimum texture side (in pixels) for online GPU S3TC compression of decoded color textures.
-const S3TC_MIN_SIDE: u32 = 256;
+/// Minimum texture side (in pixels) for online GPU S3TC/RGTC compression.
+const COMPRESS_MIN_SIDE: u32 = 256;
 
 /// Swizzle for grayscale stored in `R8`: `(r, r, r, 1)`.
 const SWIZZLE_GRAY: [u32; 4] = [glow::RED, glow::RED, glow::RED, glow::ONE];
@@ -28,6 +28,26 @@ const SWIZZLE_GRAY: [u32; 4] = [glow::RED, glow::RED, glow::RED, glow::ONE];
 const SWIZZLE_WHITE_ALPHA: [u32; 4] = [glow::ONE, glow::ONE, glow::ONE, glow::RED];
 /// Swizzle for grayscale+alpha stored in `RG8`: `(r, r, r, g)`.
 const SWIZZLE_GRAY_ALPHA: [u32; 4] = [glow::RED, glow::RED, glow::RED, glow::GREEN];
+/// Swizzle for opaque two-channel flow/direction maps stored in `RG8`: `(r, g, 0, 1)`.
+const SWIZZLE_RG_OPAQUE: [u32; 4] = [glow::RED, glow::GREEN, glow::ZERO, glow::ONE];
+
+/// Empty normalized rect (`u0 >= u1 || v0 >= v1`) signaling an all-neutral / all-zero no-op mask.
+const EMPTY_MASK_RECT: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+
+/// Active normalized picture-space `[u0, v0, u1, v1]` regions of a mask texture,
+/// padded by `+2` texels and clamped to `[0.0, 1.0]`.
+///
+/// - `Some([1.0, 1.0, 0.0, 0.0])` (empty rect, `u0 >= u1 || v0 >= v1`) means every texel in
+///   the valid picture region is zero / neutral (the effect pass is a no-op).
+/// - `None` means the active region is unknown (pre-compressed `.tex`, spritesheet, volume
+///   texture, or a deferred lazy texture not yet uploaded).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MaskBounds {
+    /// Bounding rect of texels with sampled `R != 0`.
+    pub nonzero_r: Option<[f32; 4]>,
+    /// Bounding rect of texels with sampled `|R - 127| > 1 || |G - 127| > 1`.
+    pub non_neutral_rg: Option<[f32; 4]>,
+}
 
 /// Active upload parameters passed to on-demand lazy texture loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +80,8 @@ pub struct SharedTexture {
     pub sprites: Option<SpriteSheet>,
     /// The format's number in the shaders' `TEXnFORMAT` combos.
     pub format_code: i32,
+    /// Normalized picture-space bounds of active mask texels (populated upon pixel upload).
+    pub mask_bounds: Cell<MaskBounds>,
     /// Backing source for lazy upload and post-eviction reload (`None` for built-in white).
     source: Option<TextureSource>,
     /// Last scene time (`input.time`) when this texture was bound for drawing.
@@ -109,13 +131,16 @@ impl SharedTexture {
         }
         let uploaded = match &self.source {
             Some(TextureSource::Container { files, path }) => upload_from_files(gl, files, path, budget),
-            Some(TextureSource::UserFile(path)) => upload_user_file(gl, path, budget).map(|(tex, _)| tex),
+            Some(TextureSource::UserFile(path)) => {
+                upload_user_file(gl, path, budget).map(|(tex, _, bounds)| (tex, bounds))
+            }
             None => return white.raw(),
         };
         match uploaded {
-            Ok(tex) => {
+            Ok((tex, bounds)) => {
                 let raw = tex.raw();
                 *self.texture.borrow_mut() = Some(tex);
+                self.mask_bounds.set(bounds);
                 self.last_used.set(now);
                 raw
             }
@@ -259,6 +284,10 @@ impl Share {
             resolution: [1.0; 4],
             sprites: None,
             format_code: 0,
+            mask_bounds: Cell::new(MaskBounds {
+                nonzero_r: Some([0.0, 0.0, 1.0, 1.0]),
+                non_neutral_rg: Some([0.0, 0.0, 1.0, 1.0]),
+            }),
             source: None,
             last_used: Cell::new(0.0),
             failed: Cell::new(false),
@@ -280,13 +309,14 @@ impl Share {
         if let Some(texture) = self.textures.get(&key).and_then(Weak::upgrade) {
             return Ok(Loaded::Picture(texture));
         }
-        let (texture, resolution) =
+        let (texture, resolution, bounds) =
             upload_user_file(&self.gl, path, budget).map_err(|e| format!("{name}: {e}"))?;
         let shared = Rc::new(SharedTexture {
             texture: RefCell::new(Some(texture)),
             resolution,
             sprites: None,
             format_code: 0,
+            mask_bounds: Cell::new(bounds),
             source: Some(TextureSource::UserFile(path.to_path_buf())),
             last_used: Cell::new(0.0),
             failed: Cell::new(false),
@@ -320,9 +350,10 @@ impl Share {
             if !lazy
                 && !shared.is_uploaded()
                 && !shared.failed.get()
-                && let Ok(tex) = upload_from_files(&self.gl, files, &path, budget)
+                && let Ok((tex, bounds)) = upload_from_files(&self.gl, files, &path, budget)
             {
                 *shared.texture.borrow_mut() = Some(tex);
+                shared.mask_bounds.set(bounds);
             }
             return Ok(Loaded::Picture(shared));
         }
@@ -336,19 +367,19 @@ impl Share {
         }
         let resolution = texture_resolution(&file);
         let format_code = texture_format_code(&file);
-        let uploaded = if lazy {
-            None
+        let (uploaded, bounds) = if lazy {
+            (None, MaskBounds::default())
         } else {
-            Some(
-                upload_from_handle(&self.gl, &file, &handle, budget)
-                    .map_err(|e| format!("texture {name}: {e}"))?,
-            )
+            let (tex, bounds) = upload_from_handle(&self.gl, &file, &handle, budget)
+                .map_err(|e| format!("texture {name}: {e}"))?;
+            (Some(tex), bounds)
         };
         let shared = Rc::new(SharedTexture {
             texture: RefCell::new(uploaded),
             resolution,
             sprites: file.sprites,
             format_code,
+            mask_bounds: Cell::new(bounds),
             source: Some(TextureSource::Container { files: Rc::clone(files), path }),
             last_used: Cell::new(0.0),
             failed: Cell::new(false),
@@ -739,21 +770,89 @@ fn can_downsample(file: &TextureFile) -> bool {
     !file.nearest && file.sprites.is_none() && file.depth <= 1
 }
 
-fn can_s3tc_compress(
-    gl: &Gl,
-    width: u32,
-    height: u32,
+/// Upload eligibility parameters shared across texture paths.
+#[derive(Clone, Copy)]
+struct UploadSpec {
     sampling: Sampling,
     depth: u32,
-    compress: bool,
-) -> bool {
-    compress
-        && gl.caps().s3tc
-        && !gl.caps().software
-        && !sampling.nearest
-        && depth <= 1
-        && width >= S3TC_MIN_SIDE
-        && height >= S3TC_MIN_SIDE
+    compress_textures: bool,
+}
+
+impl UploadSpec {
+    fn can_s3tc(self, gl: &Gl, width: u32, height: u32) -> bool {
+        self.compress_textures
+            && gl.caps().s3tc
+            && !gl.caps().software
+            && !self.sampling.nearest
+            && self.depth <= 1
+            && width >= COMPRESS_MIN_SIDE
+            && height >= COMPRESS_MIN_SIDE
+    }
+
+    fn can_rgtc(self, gl: &Gl, width: u32, height: u32) -> bool {
+        self.compress_textures
+            && !gl.caps().software
+            && !self.sampling.nearest
+            && self.depth <= 1
+            && width >= COMPRESS_MIN_SIDE
+            && height >= COMPRESS_MIN_SIDE
+    }
+}
+
+/// Valid picture sub-region inside an uploaded mip of stored size `(width, height)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PictureRegion {
+    width: u32,
+    height: u32,
+    pic_w: u32,
+    pic_h: u32,
+    exact_pw: f32,
+    exact_ph: f32,
+}
+
+impl PictureRegion {
+    fn full(width: u32, height: u32) -> Self {
+        Self { width, height, pic_w: width, pic_h: height, exact_pw: width as f32, exact_ph: height as f32 }
+    }
+
+    fn for_file(file: &TextureFile, width: u32, height: u32) -> Self {
+        if file.is_encoded()
+            || file.width == 0
+            || file.height == 0
+            || file.image_width == 0
+            || file.image_height == 0
+            || width == 0
+            || height == 0
+        {
+            return Self::full(width, height);
+        }
+        let base_pw = file.image_width.min(file.width);
+        let base_ph = file.image_height.min(file.height);
+        if width == file.width && height == file.height {
+            return Self {
+                width,
+                height,
+                pic_w: base_pw,
+                pic_h: base_ph,
+                exact_pw: base_pw as f32,
+                exact_ph: base_ph as f32,
+            };
+        }
+        let exact_pw = ((f64::from(base_pw) * f64::from(width)) / f64::from(file.width)) as f32;
+        let exact_ph = ((f64::from(base_ph) * f64::from(height)) / f64::from(file.height)) as f32;
+        let pic_w =
+            ((u64::from(base_pw) * u64::from(width)).div_ceil(u64::from(file.width)) as u32).clamp(1, width);
+        let pic_h = ((u64::from(base_ph) * u64::from(height)).div_ceil(u64::from(file.height)) as u32)
+            .clamp(1, height);
+        Self {
+            width,
+            height,
+            pic_w,
+            pic_h,
+            exact_pw: exact_pw.clamp(1.0, width as f32),
+            exact_ph: exact_ph.clamp(1.0, height as f32),
+        }
+    }
 }
 
 fn pixel_to_gl_format(format: PixelFormat) -> TextureFormat {
@@ -776,42 +875,272 @@ enum RgbaKind {
     WhiteAlpha,
     /// Every pixel has `r == g == b` with varying alpha: compact to `RG8` + `(R, R, R, G)`.
     GrayAlpha,
+    /// Every pixel has `b == 0` and `a == 255`: compact to `RG8` + `(R, G, 0, 1)`.
+    RgOpaque,
     /// Color pixels, all `a == 255` (eligible for DXT1).
     ColorOpaque,
     /// Color pixels with transparency (eligible for DXT5).
     ColorAlpha,
 }
 
-fn analyze_rgba(rgba: &[u8]) -> RgbaKind {
-    let mut all_gray = true;
-    let mut all_white = true;
-    let mut all_opaque = true;
-    for px in rgba.as_chunks::<4>().0 {
-        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-        if r != g || g != b {
-            all_gray = false;
-            all_white = false;
-        } else if r != 255 {
-            all_white = false;
-        }
-        if a != 255 {
-            all_opaque = false;
-        }
-        if !all_gray && !all_opaque {
-            return RgbaKind::ColorAlpha;
+#[inline]
+fn is_non_neutral_rg(r: u8, g: u8) -> bool {
+    r.abs_diff(127) > 1 || g.abs_diff(127) > 1
+}
+
+struct BoundsAcc {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl BoundsAcc {
+    fn new() -> Self {
+        Self { min_x: u32::MAX, min_y: u32::MAX, max_x: 0, max_y: 0 }
+    }
+
+    #[inline]
+    fn add_row(&mut self, y: u32, row_min: u32, row_max: u32) {
+        if row_min != u32::MAX {
+            self.min_x = self.min_x.min(row_min);
+            self.max_x = self.max_x.max(row_max);
+            if self.min_y == u32::MAX {
+                self.min_y = y;
+            }
+            self.max_y = y;
         }
     }
-    if all_gray && all_opaque {
+
+    fn finish(self, exact_pw: f32, exact_ph: f32) -> [f32; 4] {
+        if self.min_x == u32::MAX {
+            return EMPTY_MASK_RECT;
+        }
+        let pw = exact_pw.max(1.0);
+        let ph = exact_ph.max(1.0);
+        [
+            (self.min_x.saturating_sub(2) as f32 / pw).clamp(0.0, 1.0),
+            (self.min_y.saturating_sub(2) as f32 / ph).clamp(0.0, 1.0),
+            (self.max_x.saturating_add(3) as f32 / pw).clamp(0.0, 1.0),
+            (self.max_y.saturating_add(3) as f32 / ph).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+fn has_region_bytes(data: &[u8], region: PictureRegion, bpp: u64) -> bool {
+    region.width > 0
+        && region.height > 0
+        && region.pic_w > 0
+        && region.pic_h > 0
+        && region.pic_w <= region.width
+        && region.pic_h <= region.height
+        && u64::from(region.width)
+            .checked_mul(u64::from(region.height))
+            .and_then(|px| px.checked_mul(bpp))
+            .is_some_and(|need| (data.len() as u64) >= need)
+}
+
+/// Computes `MaskBounds` for an `R8` texture over its valid picture region.
+///
+/// When `gray_swizzle` is false (raw GL `R8` sampling `(R, 0, 0, 1)`), sampled `G` is always `0`
+/// (non-neutral) so `non_neutral_rg` stays `None`. When `gray_swizzle` is true (`(R, R, R, 1)`),
+/// both `nonzero_r` and `non_neutral_rg` are computed.
+fn mask_bounds_r8(data: &[u8], region: PictureRegion, gray_swizzle: bool) -> MaskBounds {
+    if !has_region_bytes(data, region, 1) {
+        return MaskBounds::default();
+    }
+    let stride = region.width as usize;
+    let pw = region.pic_w as usize;
+    let (mut nz, mut nn) = (BoundsAcc::new(), BoundsAcc::new());
+    for y in 0..region.pic_h {
+        let row_start = (y as usize) * stride;
+        let row = &data[row_start..row_start + pw];
+        let (mut r_nz_min, mut r_nz_max) = (u32::MAX, 0u32);
+        let (mut r_nn_min, mut r_nn_max) = (u32::MAX, 0u32);
+        for (x, &r) in row.iter().enumerate() {
+            if r != 0 {
+                let xu = x as u32;
+                if r_nz_min == u32::MAX {
+                    r_nz_min = xu;
+                }
+                r_nz_max = xu;
+            }
+            if gray_swizzle && r.abs_diff(127) > 1 {
+                let xu = x as u32;
+                if r_nn_min == u32::MAX {
+                    r_nn_min = xu;
+                }
+                r_nn_max = xu;
+            }
+        }
+        nz.add_row(y, r_nz_min, r_nz_max);
+        nn.add_row(y, r_nn_min, r_nn_max);
+    }
+    MaskBounds {
+        nonzero_r: Some(nz.finish(region.exact_pw, region.exact_ph)),
+        non_neutral_rg: gray_swizzle.then(|| nn.finish(region.exact_pw, region.exact_ph)),
+    }
+}
+
+/// Computes `MaskBounds` for an `RG8` texture over its valid picture region.
+///
+/// When `gray_alpha_swizzle` is true (`(R, R, R, G)`), sampled `G` equals `R`; otherwise (raw GL
+/// `RG8` sampling `(R, G, 0, 1)`), sampled `R` and `G` are the two stored channels.
+fn mask_bounds_rg8(data: &[u8], region: PictureRegion, gray_alpha_swizzle: bool) -> MaskBounds {
+    if !has_region_bytes(data, region, 2) {
+        return MaskBounds::default();
+    }
+    let stride = (region.width as usize) * 2;
+    let pw_bytes = (region.pic_w as usize) * 2;
+    let (mut nz, mut nn) = (BoundsAcc::new(), BoundsAcc::new());
+    for y in 0..region.pic_h {
+        let row_start = (y as usize) * stride;
+        let row = &data[row_start..row_start + pw_bytes];
+        let (mut r_nz_min, mut r_nz_max) = (u32::MAX, 0u32);
+        let (mut r_nn_min, mut r_nn_max) = (u32::MAX, 0u32);
+        for (x, px) in row.as_chunks::<2>().0.iter().enumerate() {
+            let r = px[0];
+            let g = if gray_alpha_swizzle { r } else { px[1] };
+            if r != 0 {
+                let xu = x as u32;
+                if r_nz_min == u32::MAX {
+                    r_nz_min = xu;
+                }
+                r_nz_max = xu;
+            }
+            if is_non_neutral_rg(r, g) {
+                let xu = x as u32;
+                if r_nn_min == u32::MAX {
+                    r_nn_min = xu;
+                }
+                r_nn_max = xu;
+            }
+        }
+        nz.add_row(y, r_nz_min, r_nz_max);
+        nn.add_row(y, r_nn_min, r_nn_max);
+    }
+    MaskBounds {
+        nonzero_r: Some(nz.finish(region.exact_pw, region.exact_ph)),
+        non_neutral_rg: Some(nn.finish(region.exact_pw, region.exact_ph)),
+    }
+}
+
+/// Single-pass NPOT-aware analysis of an RGBA8 buffer: classifies channel layout for lossless
+/// `R8`/`RG8` swizzle compaction (ignoring all-zero NPOT padding strictly for `GrayOpaque` and
+/// `RgOpaque`) and computes `MaskBounds` over `0..pic_w x 0..pic_h` simultaneously.
+fn analyze_rgba_region(rgba: &[u8], region: PictureRegion, compute_bounds: bool) -> (RgbaKind, MaskBounds) {
+    if !has_region_bytes(rgba, region, 4) {
+        return (RgbaKind::ColorAlpha, MaskBounds::default());
+    }
+    let stride = (region.width as usize) * 4;
+    let pw_bytes = (region.pic_w as usize) * 4;
+    let mut diff_rg_gb = 0u8;
+    let mut not_white = 0u8;
+    let mut any_b = 0u8;
+    let mut not_opaque = 0u8;
+    let (mut nz, mut nn) = (BoundsAcc::new(), BoundsAcc::new());
+
+    for y in 0..region.pic_h {
+        let row_start = (y as usize) * stride;
+        let row = &rgba[row_start..row_start + pw_bytes];
+        let (mut r_nz_min, mut r_nz_max) = (u32::MAX, 0u32);
+        let (mut r_nn_min, mut r_nn_max) = (u32::MAX, 0u32);
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            diff_rg_gb |= (r ^ g) | (g ^ b);
+            not_white |= (r & g & b) ^ 255;
+            any_b |= b;
+            not_opaque |= a ^ 255;
+            if compute_bounds {
+                if r != 0 {
+                    let xu = x as u32;
+                    if r_nz_min == u32::MAX {
+                        r_nz_min = xu;
+                    }
+                    r_nz_max = xu;
+                }
+                if is_non_neutral_rg(r, g) {
+                    let xu = x as u32;
+                    if r_nn_min == u32::MAX {
+                        r_nn_min = xu;
+                    }
+                    r_nn_max = xu;
+                }
+            }
+        }
+        if compute_bounds {
+            nz.add_row(y, r_nz_min, r_nz_max);
+            nn.add_row(y, r_nn_min, r_nn_max);
+        }
+    }
+
+    let bounds = if compute_bounds {
+        MaskBounds {
+            nonzero_r: Some(nz.finish(region.exact_pw, region.exact_ph)),
+            non_neutral_rg: Some(nn.finish(region.exact_pw, region.exact_ph)),
+        }
+    } else {
+        MaskBounds::default()
+    };
+
+    let has_padding = region.pic_w < region.width || region.pic_h < region.height;
+    let (pad_all_zero, pad_all_gray, pad_all_white, pad_all_rg_opaque, pad_all_opaque) = if has_padding {
+        let mut pad_any = 0u8;
+        let mut pad_diff_rg_gb = 0u8;
+        let mut pad_not_white = 0u8;
+        let mut pad_any_b = 0u8;
+        let mut pad_not_opaque = 0u8;
+        let mut scan_pad = |slice: &[u8]| {
+            for px in slice.as_chunks::<4>().0 {
+                let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+                pad_any |= r | g | b | a;
+                pad_diff_rg_gb |= (r ^ g) | (g ^ b);
+                pad_not_white |= (r & g & b) ^ 255;
+                pad_any_b |= b;
+                pad_not_opaque |= a ^ 255;
+            }
+        };
+        if region.pic_w < region.width {
+            for y in 0..region.pic_h {
+                let row_start = (y as usize) * stride;
+                scan_pad(&rgba[row_start + pw_bytes..row_start + stride]);
+            }
+        }
+        if region.pic_h < region.height {
+            let tail_start = (region.pic_h as usize) * stride;
+            let tail_end = (region.height as usize) * stride;
+            scan_pad(&rgba[tail_start..tail_end]);
+        }
+        (
+            pad_any == 0,
+            pad_diff_rg_gb == 0,
+            pad_not_white == 0,
+            pad_any_b == 0 && pad_not_opaque == 0,
+            pad_not_opaque == 0,
+        )
+    } else {
+        (false, true, true, true, true)
+    };
+
+    let all_gray = diff_rg_gb == 0;
+    let all_white = not_white == 0;
+    let all_rg_opaque = any_b == 0 && not_opaque == 0;
+    let all_opaque = not_opaque == 0;
+
+    let kind = if all_gray && all_opaque && (pad_all_zero || (pad_all_gray && pad_all_opaque)) {
         RgbaKind::GrayOpaque
-    } else if all_white {
+    } else if all_white && pad_all_white {
         RgbaKind::WhiteAlpha
-    } else if all_gray {
+    } else if all_gray && pad_all_gray {
         RgbaKind::GrayAlpha
-    } else if all_opaque {
+    } else if all_rg_opaque && (pad_all_zero || pad_all_rg_opaque) {
+        RgbaKind::RgOpaque
+    } else if all_opaque && pad_all_opaque {
         RgbaKind::ColorOpaque
     } else {
         RgbaKind::ColorAlpha
-    }
+    };
+    (kind, bounds)
 }
 
 /// Compacts RGBA8 in place to `R8` (taking byte `channel` of each pixel).
@@ -823,14 +1152,14 @@ fn compact_rgba_to_r8(data: &mut Vec<u8>, channel: usize) {
     data.truncate(pixels);
 }
 
-/// Compacts RGBA8 in place to `RG8` (`[r, a]` per pixel).
-fn compact_rgba_to_rg8(data: &mut Vec<u8>) {
+/// Compacts RGBA8 in place to `RG8` (taking channels `[c0, c1]` of each pixel).
+fn compact_rgba_to_rg8_channels(data: &mut Vec<u8>, c0: usize, c1: usize) {
     let pixels = data.len() / 4;
     for i in 0..pixels {
-        let r = data[i * 4];
-        let a = data[i * 4 + 3];
-        data[i * 2] = r;
-        data[i * 2 + 1] = a;
+        let first = data[i * 4 + c0];
+        let second = data[i * 4 + c1];
+        data[i * 2] = first;
+        data[i * 2 + 1] = second;
     }
     data.truncate(pixels * 2);
 }
@@ -849,116 +1178,175 @@ fn downsample_until(
     }
 }
 
-fn upload_rgba_compact(
+/// Single unified `R8`/`RG8` upload path: uses OpenGL 3.0 Core `RGTC1`/`RGTC2` compression on
+/// hardware GPUs when eligible, falling back to uncompressed `R8`/`RG8` on software GL or small/nearest textures.
+fn upload_r8_or_rg8(
     gl: &Gl,
-    width: u32,
-    height: u32,
-    mut data: Vec<u8>,
-    sampling: Sampling,
-    depth: u32,
-    compress_textures: bool,
+    format: TextureFormat,
+    size: (u32, u32),
+    data: &[u8],
+    spec: UploadSpec,
+    swizzle: Option<[u32; 4]>,
 ) -> Result<Texture, String> {
-    if depth <= 1 {
-        match analyze_rgba(&data) {
-            RgbaKind::GrayOpaque => {
-                compact_rgba_to_r8(&mut data, 0);
-                return Texture::from_levels_swizzled(
-                    gl,
-                    TextureFormat::R8,
-                    &[(width, height, &data)],
-                    sampling,
-                    Some(SWIZZLE_GRAY),
-                )
-                .map_err(|e| e.to_string());
-            }
-            RgbaKind::WhiteAlpha => {
-                compact_rgba_to_r8(&mut data, 3);
-                return Texture::from_levels_swizzled(
-                    gl,
-                    TextureFormat::R8,
-                    &[(width, height, &data)],
-                    sampling,
-                    Some(SWIZZLE_WHITE_ALPHA),
-                )
-                .map_err(|e| e.to_string());
-            }
-            RgbaKind::GrayAlpha => {
-                compact_rgba_to_rg8(&mut data);
-                return Texture::from_levels_swizzled(
-                    gl,
-                    TextureFormat::Rg8,
-                    &[(width, height, &data)],
-                    sampling,
-                    Some(SWIZZLE_GRAY_ALPHA),
-                )
-                .map_err(|e| e.to_string());
-            }
-            RgbaKind::ColorOpaque
-                if can_s3tc_compress(gl, width, height, sampling, depth, compress_textures) =>
-            {
-                return Texture::from_rgba_compressed(gl, &[(width, height, &data)], sampling, true)
+    if spec.can_rgtc(gl, size.0, size.1) {
+        match format {
+            TextureFormat::R8 => {
+                return Texture::from_r8_compressed(gl, &[(size.0, size.1, data)], spec.sampling, swizzle)
                     .map_err(|e| e.to_string());
             }
-            RgbaKind::ColorAlpha
-                if can_s3tc_compress(gl, width, height, sampling, depth, compress_textures) =>
-            {
-                return Texture::from_rgba_compressed(gl, &[(width, height, &data)], sampling, false)
+            TextureFormat::Rg8 => {
+                return Texture::from_rg8_compressed(gl, &[(size.0, size.1, data)], spec.sampling, swizzle)
                     .map_err(|e| e.to_string());
             }
             _ => {}
         }
     }
-    Texture::from_levels_swizzled(gl, TextureFormat::Rgba8, &[(width, height, &data)], sampling, None)
+    Texture::from_levels_swizzled(gl, format, &[(size.0, size.1, data)], spec.sampling, swizzle)
         .map_err(|e| e.to_string())
+}
+
+fn upload_rgba_compact(
+    gl: &Gl,
+    region: PictureRegion,
+    mut data: Vec<u8>,
+    spec: UploadSpec,
+    compute_bounds: bool,
+) -> Result<(Texture, MaskBounds), String> {
+    let size = (region.width, region.height);
+    let (kind, bounds) = if spec.depth <= 1 {
+        analyze_rgba_region(&data, region, compute_bounds)
+    } else {
+        (RgbaKind::ColorAlpha, MaskBounds::default())
+    };
+    if spec.depth <= 1 {
+        match kind {
+            RgbaKind::GrayOpaque => {
+                compact_rgba_to_r8(&mut data, 0);
+                let tex = upload_r8_or_rg8(gl, TextureFormat::R8, size, &data, spec, Some(SWIZZLE_GRAY))?;
+                return Ok((tex, bounds));
+            }
+            RgbaKind::WhiteAlpha => {
+                compact_rgba_to_r8(&mut data, 3);
+                let tex =
+                    upload_r8_or_rg8(gl, TextureFormat::R8, size, &data, spec, Some(SWIZZLE_WHITE_ALPHA))?;
+                return Ok((tex, bounds));
+            }
+            RgbaKind::GrayAlpha => {
+                compact_rgba_to_rg8_channels(&mut data, 0, 3);
+                let tex =
+                    upload_r8_or_rg8(gl, TextureFormat::Rg8, size, &data, spec, Some(SWIZZLE_GRAY_ALPHA))?;
+                return Ok((tex, bounds));
+            }
+            RgbaKind::RgOpaque => {
+                compact_rgba_to_rg8_channels(&mut data, 0, 1);
+                let tex =
+                    upload_r8_or_rg8(gl, TextureFormat::Rg8, size, &data, spec, Some(SWIZZLE_RG_OPAQUE))?;
+                return Ok((tex, bounds));
+            }
+            RgbaKind::ColorOpaque if spec.can_s3tc(gl, size.0, size.1) => {
+                let tex = Texture::from_rgba_compressed(gl, &[(size.0, size.1, &data)], spec.sampling, true)
+                    .map_err(|e| e.to_string())?;
+                return Ok((tex, bounds));
+            }
+            RgbaKind::ColorAlpha if spec.can_s3tc(gl, size.0, size.1) => {
+                let tex = Texture::from_rgba_compressed(gl, &[(size.0, size.1, &data)], spec.sampling, false)
+                    .map_err(|e| e.to_string())?;
+                return Ok((tex, bounds));
+            }
+            _ => {}
+        }
+    }
+    let tex = Texture::from_levels_swizzled(
+        gl,
+        TextureFormat::Rgba8,
+        &[(size.0, size.1, &data)],
+        spec.sampling,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((tex, bounds))
 }
 
 fn upload_decoded_picture(
     gl: &Gl,
     mut pic: DecodedPicture,
-    sampling: Sampling,
-    depth: u32,
+    spec: UploadSpec,
     max_side: u32,
     allow_downsample: bool,
-    compress_textures: bool,
-) -> Result<Texture, String> {
+    compute_bounds: bool,
+) -> Result<(Texture, MaskBounds), String> {
     if allow_downsample {
         downsample_until(&mut pic.width, &mut pic.height, pic.format, &mut pic.data, max_side);
     }
+    let region = PictureRegion::full(pic.width, pic.height);
+    let size = (pic.width, pic.height);
     match (pic.format, pic.swizzle) {
-        (PictureFormat::R8, PictureSwizzle::Gray) => Texture::from_levels_swizzled(
-            gl,
-            TextureFormat::R8,
-            &[(pic.width, pic.height, &pic.data)],
-            sampling,
-            Some(SWIZZLE_GRAY),
-        )
-        .map_err(|e| e.to_string()),
-        (PictureFormat::Rg8, PictureSwizzle::GrayAlpha) => Texture::from_levels_swizzled(
-            gl,
-            TextureFormat::Rg8,
-            &[(pic.width, pic.height, &pic.data)],
-            sampling,
-            Some(SWIZZLE_GRAY_ALPHA),
-        )
-        .map_err(|e| e.to_string()),
-        _ => upload_rgba_compact(gl, pic.width, pic.height, pic.data, sampling, depth, compress_textures),
+        (PictureFormat::R8, PictureSwizzle::Gray) => {
+            let bounds = if compute_bounds && spec.depth <= 1 {
+                mask_bounds_r8(&pic.data, region, true)
+            } else {
+                MaskBounds::default()
+            };
+            let tex = upload_r8_or_rg8(gl, TextureFormat::R8, size, &pic.data, spec, Some(SWIZZLE_GRAY))?;
+            Ok((tex, bounds))
+        }
+        (PictureFormat::Rg8, PictureSwizzle::GrayAlpha) => {
+            let bounds = if compute_bounds && spec.depth <= 1 {
+                mask_bounds_rg8(&pic.data, region, true)
+            } else {
+                MaskBounds::default()
+            };
+            let tex =
+                upload_r8_or_rg8(gl, TextureFormat::Rg8, size, &pic.data, spec, Some(SWIZZLE_GRAY_ALPHA))?;
+            Ok((tex, bounds))
+        }
+        _ => upload_rgba_compact(gl, region, pic.data, spec, compute_bounds),
     }
 }
 
-fn upload_user_file(gl: &Gl, path: &Path, budget: TextureBudget) -> Result<(Texture, [f32; 4]), String> {
+fn upload_user_file(
+    gl: &Gl,
+    path: &Path,
+    budget: TextureBudget,
+) -> Result<(Texture, [f32; 4], MaskBounds), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let pic = picture::decode_compact(&bytes).map_err(|e| e.to_string())?;
     let (orig_w, orig_h) = (pic.width as f32, pic.height as f32);
-    let sampling = Sampling { clamp: true, nearest: false };
-    let texture =
-        upload_decoded_picture(gl, pic, sampling, 1, budget.max_side, true, budget.compress_textures)?;
-    Ok((texture, [orig_w, orig_h, orig_w, orig_h]))
+    let spec = UploadSpec {
+        sampling: Sampling { clamp: true, nearest: false },
+        depth: 1,
+        compress_textures: budget.compress_textures,
+    };
+    let (texture, bounds) = upload_decoded_picture(gl, pic, spec, budget.max_side, true, true)?;
+    Ok((texture, [orig_w, orig_h, orig_w, orig_h], bounds))
 }
 
-fn upload_from_files(gl: &Gl, files: &Files, path: &str, budget: TextureBudget) -> Result<Texture, String> {
+fn upload_from_files(
+    gl: &Gl,
+    files: &Files,
+    path: &str,
+    budget: TextureBudget,
+) -> Result<(Texture, MaskBounds), String> {
     let handle = files.open(path).map_err(|e| e.to_string())?;
     let file = TextureFile::parse_handle(&handle).map_err(|e| e.to_string())?;
     upload_from_handle(gl, &file, &handle, budget)
+}
+
+#[derive(Clone, Copy)]
+enum StreamCompact {
+    None,
+    R8(usize),
+    Rg8(usize, usize),
+}
+
+impl StreamCompact {
+    fn apply(self, out: &mut Vec<u8>) {
+        match self {
+            StreamCompact::None => {}
+            StreamCompact::R8(ch) => compact_rgba_to_r8(out, ch),
+            StreamCompact::Rg8(c0, c1) => compact_rgba_to_rg8_channels(out, c0, c1),
+        }
+    }
 }
 
 /// Streams a parsed `.tex` container onto the GPU one mip level at a time using
@@ -968,9 +1356,11 @@ fn upload_from_handle(
     file: &TextureFile,
     handle: &FileHandle<'_>,
     budget: TextureBudget,
-) -> Result<Texture, String> {
+) -> Result<(Texture, MaskBounds), String> {
     let image = file.images.first().filter(|i| !i.mips.is_empty()).ok_or("the texture has no picture")?;
     let sampling = Sampling { clamp: file.clamp, nearest: file.nearest };
+    let spec = UploadSpec { sampling, depth: file.depth, compress_textures: budget.compress_textures };
+    let compute_bounds = file.sprites.is_none() && file.depth <= 1;
     let first = select_first_mip(file, budget);
     let mut scratch = Vec::new();
     let mut out = Vec::new();
@@ -982,15 +1372,7 @@ fn upload_from_handle(
             return Err("expected encoded picture data".to_owned());
         };
         let pic = picture::decode_compact(&out).map_err(|e| e.to_string())?;
-        return upload_decoded_picture(
-            gl,
-            pic,
-            sampling,
-            file.depth,
-            budget.max_side,
-            can_downsample(file),
-            budget.compress_textures,
-        );
+        return upload_decoded_picture(gl, pic, spec, budget.max_side, can_downsample(file), compute_bounds);
     }
 
     // Software GL uploads only the selected mip for 2D textures (saves ~25% RAM and LOD math).
@@ -1016,11 +1398,30 @@ fn upload_from_handle(
         {
             downsample_until(&mut w, &mut h, pic_fmt, &mut out, budget.max_side);
         }
-        if pixel_format == PixelFormat::Rgba8 && file.depth <= 1 && !file.nearest {
-            return upload_rgba_compact(gl, w, h, out, sampling, file.depth, budget.compress_textures);
-        }
-        return Texture::from_levels(gl, pixel_to_gl_format(pixel_format), &[(w, h, &out)], sampling)
-            .map_err(|e| e.to_string());
+        let region = PictureRegion::for_file(file, w, h);
+        return match pixel_format {
+            PixelFormat::Rgba8 if file.depth <= 1 => {
+                upload_rgba_compact(gl, region, out, spec, compute_bounds)
+            }
+            PixelFormat::R8 => {
+                let bounds =
+                    if compute_bounds { mask_bounds_r8(&out, region, false) } else { MaskBounds::default() };
+                let tex = upload_r8_or_rg8(gl, TextureFormat::R8, (w, h), &out, spec, None)?;
+                Ok((tex, bounds))
+            }
+            PixelFormat::Rg8 => {
+                let bounds =
+                    if compute_bounds { mask_bounds_rg8(&out, region, false) } else { MaskBounds::default() };
+                let tex = upload_r8_or_rg8(gl, TextureFormat::Rg8, (w, h), &out, spec, None)?;
+                Ok((tex, bounds))
+            }
+            _ => {
+                let tex =
+                    Texture::from_levels(gl, pixel_to_gl_format(pixel_format), &[(w, h, &out)], sampling)
+                        .map_err(|e| e.to_string())?;
+                Ok((tex, MaskBounds::default()))
+            }
+        };
     }
 
     // Multi-mip raw texture: stream one level at a time directly into GL.
@@ -1030,24 +1431,79 @@ fn upload_from_handle(
     else {
         return Err("video textures are not loaded as pictures".to_owned());
     };
-    let use_s3tc = first_fmt == PixelFormat::Rgba8
-        && can_s3tc_compress(
-            gl,
-            first_mip.width,
-            first_mip.height,
-            sampling,
-            file.depth,
-            budget.compress_textures,
-        );
-    let mut upload = if use_s3tc {
-        let opaque = matches!(analyze_rgba(&out), RgbaKind::GrayOpaque | RgbaKind::ColorOpaque);
-        Texture::begin_compressed_rgba_upload(gl, first_mip.width, first_mip.height, opaque)
-            .map_err(|e| e.to_string())?
-    } else {
-        Texture::begin_upload(gl, pixel_to_gl_format(first_fmt), first_mip.width, first_mip.height)
-            .map_err(|e| e.to_string())?
+    let (w, h) = (first_mip.width, first_mip.height);
+    let region = PictureRegion::for_file(file, w, h);
+    let begin_r8 = || {
+        if spec.can_rgtc(gl, w, h) {
+            Texture::begin_compressed_r8_upload(gl, w, h)
+        } else {
+            Texture::begin_upload(gl, TextureFormat::R8, w, h)
+        }
+        .map_err(|e| e.to_string())
     };
-    upload.level(0, first_mip.width, first_mip.height, &out).map_err(|e| e.to_string())?;
+    let begin_rg8 = || {
+        if spec.can_rgtc(gl, w, h) {
+            Texture::begin_compressed_rg8_upload(gl, w, h)
+        } else {
+            Texture::begin_upload(gl, TextureFormat::Rg8, w, h)
+        }
+        .map_err(|e| e.to_string())
+    };
+
+    let (mut upload, swizzle, compact, bounds) = match first_fmt {
+        PixelFormat::R8 => {
+            let bounds =
+                if compute_bounds { mask_bounds_r8(&out, region, false) } else { MaskBounds::default() };
+            (begin_r8()?, None, StreamCompact::None, bounds)
+        }
+        PixelFormat::Rg8 => {
+            let bounds =
+                if compute_bounds { mask_bounds_rg8(&out, region, false) } else { MaskBounds::default() };
+            (begin_rg8()?, None, StreamCompact::None, bounds)
+        }
+        PixelFormat::Rgba8 if file.depth <= 1 => {
+            let (kind, bounds) = analyze_rgba_region(&out, region, compute_bounds);
+            match kind {
+                RgbaKind::GrayOpaque => (begin_r8()?, Some(SWIZZLE_GRAY), StreamCompact::R8(0), bounds),
+                RgbaKind::WhiteAlpha => {
+                    (begin_r8()?, Some(SWIZZLE_WHITE_ALPHA), StreamCompact::R8(3), bounds)
+                }
+                RgbaKind::GrayAlpha => {
+                    (begin_rg8()?, Some(SWIZZLE_GRAY_ALPHA), StreamCompact::Rg8(0, 3), bounds)
+                }
+                RgbaKind::RgOpaque => {
+                    (begin_rg8()?, Some(SWIZZLE_RG_OPAQUE), StreamCompact::Rg8(0, 1), bounds)
+                }
+                RgbaKind::ColorOpaque if spec.can_s3tc(gl, w, h) => (
+                    Texture::begin_compressed_rgba_upload(gl, w, h, true).map_err(|e| e.to_string())?,
+                    None,
+                    StreamCompact::None,
+                    bounds,
+                ),
+                RgbaKind::ColorAlpha if spec.can_s3tc(gl, w, h) => (
+                    Texture::begin_compressed_rgba_upload(gl, w, h, false).map_err(|e| e.to_string())?,
+                    None,
+                    StreamCompact::None,
+                    bounds,
+                ),
+                _ => (
+                    Texture::begin_upload(gl, TextureFormat::Rgba8, w, h).map_err(|e| e.to_string())?,
+                    None,
+                    StreamCompact::None,
+                    bounds,
+                ),
+            }
+        }
+        _ => (
+            Texture::begin_upload(gl, pixel_to_gl_format(first_fmt), w, h).map_err(|e| e.to_string())?,
+            None,
+            StreamCompact::None,
+            MaskBounds::default(),
+        ),
+    };
+
+    compact.apply(&mut out);
+    upload.level(0, w, h, &out).map_err(|e| e.to_string())?;
     for (dst, level) in (first + 1..end_level).enumerate() {
         let mip = &image.mips[level];
         let MipData::Raw(_) =
@@ -1055,9 +1511,11 @@ fn upload_from_handle(
         else {
             return Err("video textures are not loaded as pictures".to_owned());
         };
+        compact.apply(&mut out);
         upload.level((dst + 1) as u32, mip.width, mip.height, &out).map_err(|e| e.to_string())?;
     }
-    upload.finish(sampling, None).map_err(|e| e.to_string())
+    let tex = upload.finish(sampling, swizzle).map_err(|e| e.to_string())?;
+    Ok((tex, bounds))
 }
 
 #[cfg(test)]
@@ -1113,23 +1571,178 @@ mod tests {
 
     #[test]
     fn rgba_analysis_and_in_place_compaction_keep_exact_channels() {
+        let full_2x1 = PictureRegion::full(2, 1);
+
         let mut gray = vec![10, 10, 10, 255, 200, 200, 200, 255];
-        assert_eq!(analyze_rgba(&gray), RgbaKind::GrayOpaque);
+        assert_eq!(analyze_rgba_region(&gray, full_2x1, false).0, RgbaKind::GrayOpaque);
         compact_rgba_to_r8(&mut gray, 0);
         assert_eq!(gray, [10, 200]);
 
         let mut white_alpha = vec![255, 255, 255, 0, 255, 255, 255, 128];
-        assert_eq!(analyze_rgba(&white_alpha), RgbaKind::WhiteAlpha);
+        assert_eq!(analyze_rgba_region(&white_alpha, full_2x1, false).0, RgbaKind::WhiteAlpha);
         compact_rgba_to_r8(&mut white_alpha, 3);
         assert_eq!(white_alpha, [0, 128]);
 
         let mut gray_alpha = vec![40, 40, 40, 100, 90, 90, 90, 255];
-        assert_eq!(analyze_rgba(&gray_alpha), RgbaKind::GrayAlpha);
-        compact_rgba_to_rg8(&mut gray_alpha);
+        assert_eq!(analyze_rgba_region(&gray_alpha, full_2x1, false).0, RgbaKind::GrayAlpha);
+        compact_rgba_to_rg8_channels(&mut gray_alpha, 0, 3);
         assert_eq!(gray_alpha, [40, 100, 90, 255]);
 
-        assert_eq!(analyze_rgba(&[10, 20, 30, 255]), RgbaKind::ColorOpaque);
-        assert_eq!(analyze_rgba(&[10, 20, 30, 128]), RgbaKind::ColorAlpha);
+        let mut rg_opaque = vec![127, 127, 0, 255, 90, 210, 0, 255];
+        assert_eq!(analyze_rgba_region(&rg_opaque, full_2x1, false).0, RgbaKind::RgOpaque);
+        compact_rgba_to_rg8_channels(&mut rg_opaque, 0, 1);
+        assert_eq!(rg_opaque, [127, 127, 90, 210]);
+
+        assert_eq!(
+            analyze_rgba_region(&[10, 20, 30, 255], PictureRegion::full(1, 1), false).0,
+            RgbaKind::ColorOpaque
+        );
+        assert_eq!(
+            analyze_rgba_region(&[10, 20, 30, 128], PictureRegion::full(1, 1), false).0,
+            RgbaKind::ColorAlpha
+        );
+    }
+
+    #[test]
+    fn npot_zero_padding_rules_and_mask_bounds() {
+        // 4x4 stored with 3x2 valid picture region and all-zero NPOT padding.
+        let region = PictureRegion { width: 4, height: 4, pic_w: 3, pic_h: 2, exact_pw: 3.0, exact_ph: 2.0 };
+        let make_padded = |fill: [u8; 4], pad: [u8; 4]| -> Vec<u8> {
+            let mut buf = vec![0u8; 4 * 4 * 4];
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let px = if x < 3 && y < 2 { fill } else { pad };
+                    let off = (y * 4 + x) * 4;
+                    buf[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            buf
+        };
+
+        // GrayOpaque ignores all-zero NPOT padding.
+        let gray_padded = make_padded([80, 80, 80, 255], [0, 0, 0, 0]);
+        assert_eq!(analyze_rgba_region(&gray_padded, region, false).0, RgbaKind::GrayOpaque);
+
+        // RgOpaque ignores all-zero NPOT padding.
+        let rg_padded = make_padded([127, 127, 0, 255], [0, 0, 0, 0]);
+        let (kind, bounds) = analyze_rgba_region(&rg_padded, region, true);
+        assert_eq!(kind, RgbaKind::RgOpaque);
+        assert_eq!(bounds.non_neutral_rg, Some(EMPTY_MASK_RECT));
+        assert_eq!(bounds.nonzero_r, Some([0.0, 0.0, 1.0, 1.0]));
+
+        // ColorOpaque must NOT ignore all-zero NPOT padding (falls back to ColorAlpha).
+        let color_padded = make_padded([10, 20, 30, 255], [0, 0, 0, 0]);
+        assert_eq!(analyze_rgba_region(&color_padded, region, false).0, RgbaKind::ColorAlpha);
+
+        // WhiteAlpha with all-zero padding falls back to GrayAlpha (preserving black transparent border).
+        let white_alpha_padded = make_padded([255, 255, 255, 128], [0, 0, 0, 0]);
+        assert_eq!(analyze_rgba_region(&white_alpha_padded, region, false).0, RgbaKind::GrayAlpha);
+
+        // Non-zero colored padding is never ignored for GrayOpaque or RgOpaque.
+        let bad_pad_gray = make_padded([80, 80, 80, 255], [5, 10, 15, 255]);
+        assert_eq!(analyze_rgba_region(&bad_pad_gray, region, false).0, RgbaKind::ColorOpaque);
+        let bad_pad_rg = make_padded([127, 127, 0, 255], [5, 10, 15, 255]);
+        assert_eq!(analyze_rgba_region(&bad_pad_rg, region, false).0, RgbaKind::ColorOpaque);
+    }
+
+    #[test]
+    fn mask_bounds_padding_clamping_and_noop_across_formats() {
+        // 100x50 valid region inside 128x64 NPOT buffer; active pixel at (50, 25) and garbage in padding.
+        let region =
+            PictureRegion { width: 128, height: 64, pic_w: 100, pic_h: 50, exact_pw: 100.0, exact_ph: 50.0 };
+
+        // RGBA8: all-zero valid region with garbage in padding -> nonzero_r is EMPTY_MASK_RECT.
+        let mut rgba = vec![0u8; 128 * 64 * 4];
+        // Put non-zero pixel strictly in NPOT padding (must be ignored by MaskBounds).
+        let pad_off = (10 * 128 + 110) * 4;
+        rgba[pad_off..pad_off + 4].copy_from_slice(&[255, 255, 0, 255]);
+        let (_, b_empty) = analyze_rgba_region(&rgba, region, true);
+        assert_eq!(b_empty.nonzero_r, Some(EMPTY_MASK_RECT));
+
+        // Now paint neutral flow (127,127,0,255) & (128,126,0,255) across valid region and one active pixel at (50,25).
+        for y in 0..50usize {
+            for x in 0..100usize {
+                let off = (y * 128 + x) * 4;
+                let px = if (x + y) % 2 == 0 { [127, 127, 0, 255] } else { [128, 126, 0, 255] };
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let (_, b_neutral) = analyze_rgba_region(&rgba, region, true);
+        assert_eq!(b_neutral.non_neutral_rg, Some(EMPTY_MASK_RECT));
+
+        let act_off = (25 * 128 + 50) * 4;
+        rgba[act_off..act_off + 4].copy_from_slice(&[200, 127, 0, 255]);
+        let (_, b_one) = analyze_rgba_region(&rgba, region, true);
+        assert_eq!(b_one.non_neutral_rg, Some([48.0 / 100.0, 23.0 / 50.0, 53.0 / 100.0, 28.0 / 50.0]));
+
+        // R8 native (no swizzle) -> non_neutral_rg is None; gray_swizzle -> computes both.
+        let mut r8 = vec![0u8; 128 * 64];
+        r8[25 * 128 + 50] = 42;
+        let b_r8_raw = mask_bounds_r8(&r8, region, false);
+        assert_eq!(b_r8_raw.nonzero_r, Some([48.0 / 100.0, 23.0 / 50.0, 53.0 / 100.0, 28.0 / 50.0]));
+        assert_eq!(b_r8_raw.non_neutral_rg, None);
+
+        let r8_neutral = vec![127u8; 128 * 64];
+        let b_r8_gray = mask_bounds_r8(&r8_neutral, region, true);
+        assert_eq!(b_r8_gray.nonzero_r, Some([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(b_r8_gray.non_neutral_rg, Some(EMPTY_MASK_RECT));
+
+        // RG8 native vs gray-alpha swizzle.
+        let mut rg8 = vec![127u8; 128 * 64 * 2];
+        rg8[(25 * 128 + 50) * 2 + 1] = 200; // G active, R neutral
+        let b_rg8_raw = mask_bounds_rg8(&rg8, region, false);
+        assert_eq!(b_rg8_raw.non_neutral_rg, Some([48.0 / 100.0, 23.0 / 50.0, 53.0 / 100.0, 28.0 / 50.0]));
+        // With GrayAlpha swizzle, stored G is alpha, sampled G == R == 127 -> neutral no-op!
+        let b_rg8_ga = mask_bounds_rg8(&rg8, region, true);
+        assert_eq!(b_rg8_ga.non_neutral_rg, Some(EMPTY_MASK_RECT));
+
+        // Truncated data safely returns default without panicking.
+        assert_eq!(
+            analyze_rgba_region(&[0u8; 4], region, true),
+            (RgbaKind::ColorAlpha, MaskBounds::default())
+        );
+        assert_eq!(mask_bounds_r8(&[0u8; 4], region, false), MaskBounds::default());
+        assert_eq!(mask_bounds_rg8(&[0u8; 4], region, false), MaskBounds::default());
+    }
+
+    #[test]
+    fn picture_region_scales_raw_npot_mips_and_keeps_encoded_full() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TEXV0001\0");
+        raw.extend_from_slice(b"TEXI0001\0");
+        raw.extend_from_slice(&0u32.to_le_bytes()); // Rgba8
+        raw.extend_from_slice(&0u32.to_le_bytes()); // flags
+        raw.extend_from_slice(&1024u32.to_le_bytes()); // stored w
+        raw.extend_from_slice(&1024u32.to_le_bytes()); // stored h
+        raw.extend_from_slice(&960u32.to_le_bytes()); // image w
+        raw.extend_from_slice(&540u32.to_le_bytes()); // image h
+        raw.extend_from_slice(&0u32.to_le_bytes()); // avg color
+        raw.extend_from_slice(b"TEXB0001\0");
+        raw.extend_from_slice(&1u32.to_le_bytes()); // 1 image
+        raw.extend_from_slice(&1u32.to_le_bytes()); // 1 mip
+        raw.extend_from_slice(&1024u32.to_le_bytes());
+        raw.extend_from_slice(&1024u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes()); // dummy len
+        raw.extend_from_slice(&[0u8; 4]);
+        let file = TextureFile::parse(&raw).unwrap();
+        assert!(!file.is_encoded());
+
+        let mip0 = PictureRegion::for_file(&file, 1024, 1024);
+        assert_eq!(mip0.pic_w, 960);
+        assert_eq!(mip0.pic_h, 540);
+        assert_eq!(mip0.exact_pw, 960.0);
+        assert_eq!(mip0.exact_ph, 540.0);
+
+        let mip1 = PictureRegion::for_file(&file, 512, 512);
+        assert_eq!(mip1.pic_w, 480);
+        assert_eq!(mip1.pic_h, 270);
+        assert_eq!(mip1.exact_pw, 480.0);
+        assert_eq!(mip1.exact_ph, 270.0);
+
+        let enc_bytes = synthetic_encoded_tex(&[(1920, 1080)], 1920, 1080);
+        let enc_file = TextureFile::parse(&enc_bytes).unwrap();
+        let enc_reg = PictureRegion::for_file(&enc_file, 960, 540);
+        assert_eq!(enc_reg, PictureRegion::full(960, 540));
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub struct VideoHub {
     pub cache: Option<PathBuf>,
     /// How streams opened from now on are played.
     pub options: VideoOptions,
+    /// Output FPS cap applied to software streams for guarded `vd-lavc-skipframe=nonref`.
+    target_fps: f64,
 }
 
 impl VideoHub {
@@ -46,6 +48,7 @@ impl VideoHub {
             limits: Limits { max_width: 0, max_fps: 0.0 },
             cache: None,
             options: VideoOptions::default(),
+            target_fps: 0.0,
         }
     }
 
@@ -58,6 +61,7 @@ impl VideoHub {
             limits: Limits { max_width: 0, max_fps: 0.0 },
             cache: None,
             options: VideoOptions { decode_threads: 0, ..VideoOptions::default() },
+            target_fps: 0.0,
         }
     }
 
@@ -92,10 +96,13 @@ impl VideoHub {
         let audio = sounds(self.options.audio && self.options.volume > 0.0, heard);
         let options = VideoOptions { audio, ..self.options.clone() };
         let source = copy.as_deref().unwrap_or(&key);
-        let opened = match &self.gl {
+        let mut opened = match &self.gl {
             Some(gl) => VideoStream::open(gl, source, &options, self.waker.clone())?,
             None => VideoStream::open_sw(source, &options, self.waker.clone())?,
         };
+        if self.target_fps > 0.0 {
+            opened.set_target_fps(self.target_fps);
+        }
         let stream = Rc::new(RefCell::new(opened));
         self.sweep();
         self.streams.insert(
@@ -124,6 +131,37 @@ impl VideoHub {
     /// Sets the decoder/transcoder thread cap (`0` = automatic).
     pub fn set_threads(&mut self, threads: u32) {
         self.options.decode_threads = threads;
+    }
+
+    /// Sets the output FPS cap used to opportunistically drop non-reference B-frames
+    /// (`vd-lavc-skipframe=nonref`) on high-FPS software streams (`0.0` = uncapped).
+    pub fn set_target_fps(&mut self, max_fps: f64) {
+        let max_fps = if max_fps.is_finite() && max_fps > 0.0 { max_fps } else { 0.0 };
+        self.target_fps = max_fps;
+        for playing in self.streams.values() {
+            if let Some(stream) = playing.stream.upgrade() {
+                stream.borrow_mut().set_target_fps(max_fps);
+            }
+        }
+    }
+
+    /// Detaches lazily attached GL handles and mirror textures from all live software streams
+    /// before tearing down an idle software EGL display (`llvmpipe`).
+    pub fn detach_gl(&mut self) {
+        self.sweep();
+        for playing in self.streams.values() {
+            if let Some(stream) = playing.stream.upgrade() {
+                stream.borrow_mut().detach_gl();
+            }
+        }
+    }
+
+    /// Whether any live stream has a decoded frame waiting to be rendered.
+    pub fn has_fresh_frame(&self) -> bool {
+        self.streams
+            .values()
+            .filter_map(|playing| playing.stream.upgrade())
+            .any(|stream| stream.borrow().has_fresh_frame())
     }
 
     /// Drops dead stream entries and stops any abandoned background re-encode immediately.
@@ -282,6 +320,9 @@ mod tests {
         assert_eq!(hub.cpu_bytes(), 0);
         assert_eq!(hub.trim_paused(), 0);
         hub.drain_events();
+        hub.set_target_fps(30.0);
+        assert!(!hub.has_fresh_frame());
+        hub.detach_gl();
         hub.sweep();
     }
 }

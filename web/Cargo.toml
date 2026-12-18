@@ -15,7 +15,7 @@ wepaper-ipc.workspace = true
 # WebKit's view implements; without it webkit6 does not build.
 gtk4 = { version = "0.11", features = ["v4_12"] }
 gtk4-layer-shell = "0.8"
-lexopt = "0.3"
+lexopt.workspace = true
 webkit6 = "0.6"
 
 [lints]

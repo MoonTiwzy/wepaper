@@ -13,7 +13,8 @@ pub const USAGE: &str = "\
 Talking to the daemon:
   show <wallpaper> [--on OUTPUT] [-p K=V]...   show a wallpaper (a folder or a workshop id)
   hide [--on OUTPUT]                           take the wallpaper off
-  pause | resume [--on OUTPUT]                 freeze on the current frame, play again
+  pause [--covered] [--on OUTPUT]              freeze on the current frame (--covered: occluded blank)
+  resume [--on OUTPUT]                         play again
   status                                       what is shown where
   get [PATH]                                   a value of the control tree, or a whole branch
   set PATH VALUE                               change one (config/fps, outputs/DP-1/wallpaper/properties/...)
@@ -84,7 +85,7 @@ fn summary(tree: &Value) -> String {
 
 pub fn run(command: &str, mut args: lexopt::Parser) -> Result<(), Failure> {
     use lexopt::prelude::*;
-    let (mut socket, mut json, mut output) = (None::<PathBuf>, false, None::<String>);
+    let (mut socket, mut json, mut output, mut covered) = (None::<PathBuf>, false, None::<String>, false);
     let mut properties = Vec::new();
     let mut words: Vec<String> = Vec::new();
     while let Some(arg) = args.next().map_err(|e| e.to_string())? {
@@ -92,6 +93,7 @@ pub fn run(command: &str, mut args: lexopt::Parser) -> Result<(), Failure> {
             Long("socket") => socket = Some(value(&mut args)?.into()),
             Long("json") => json = true,
             Long("on") | Long("output") => output = Some(value(&mut args)?),
+            Long("covered") if command == "pause" => covered = true,
             Short('p') | Long("property") => properties.push(parse_property(&value(&mut args)?)?),
             Short('h') | Long("help") => {
                 print!("{USAGE}");
@@ -110,7 +112,7 @@ pub fn run(command: &str, mut args: lexopt::Parser) -> Result<(), Failure> {
             properties: (!properties.is_empty()).then_some(properties),
         },
         "hide" => Request::Hide { output },
-        "pause" => Request::Pause { output },
+        "pause" => Request::Pause { output, covered },
         "resume" => Request::Resume { output },
         "status" => Request::Get { path: String::new() },
         "get" => Request::Get { path: words.first().cloned().unwrap_or_default() },

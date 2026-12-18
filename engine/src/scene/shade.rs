@@ -5,13 +5,27 @@ use std::rc::Rc;
 use wepaper_json::Value;
 
 use crate::doc::{Dyn, FromDoc, floats};
-use crate::glsl::Combos;
+use crate::glsl::{Combos, Declared, StockShader};
 use crate::gpu::{Program, Uniform};
 use crate::read::Files;
-use crate::share::{Loaded, Share, SharedTexture};
+use crate::share::{Loaded, ShaderPair, Share, SharedTexture};
 use crate::video::SharedVideo;
 
 use super::bindings::{Bindings, Slot};
+
+/// Where an effect pass is guaranteed to be an exact identity (`out == in`) outside a
+/// local mask texture's active bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskRegion {
+    /// Identity wherever sampler `u32` has `r == 0`.
+    NonZeroR(u32),
+    /// Identity wherever sampler `u32` has neutral flow `(127, 127)`.
+    NonNeutralRg(u32),
+    /// Identity wherever `flow` is neutral `(127, 127)`, or everywhere if `opacity` is
+    /// completely zero (`nonzero_r` empty). Non-empty `opacity` bounds must not be intersected
+    /// with `flow` because `shake.frag` samples `opacity` at a flow-displaced coordinate.
+    NonNeutralRgWithOpacity { flow: u32, opacity: u32 },
+}
 
 /// Where a texture slot's picture comes from when the pass is drawn.
 pub(crate) enum TextureRef {
@@ -123,6 +137,8 @@ pub(crate) struct Shade {
     pub(crate) has_spritesheet: bool,
     /// The pass samples a video texture.
     pub(crate) has_video: bool,
+    /// Verified stock local-mask identity region, when safe to scissor/skip outside mask bounds.
+    pub(crate) mask_region: Option<MaskRegion>,
 }
 
 impl Shade {
@@ -300,6 +316,18 @@ impl Shade {
         input: &PassInput<'_>,
         bindings: &mut Bindings,
     ) -> Result<Self, String> {
+        Self::compile_effect(share, files, input, bindings, false)
+    }
+
+    /// Compiles an effect pass with optional software-GL combo caps and verified stock
+    /// shader optimizations.
+    pub(crate) fn compile_effect(
+        share: &mut Share,
+        files: &Rc<Files>,
+        input: &PassInput<'_>,
+        bindings: &mut Bindings,
+        software: bool,
+    ) -> Result<Self, String> {
         let pair = share
             .shader(files, input.shader)
             .ok_or_else(|| format!("shader {} is not in the wallpaper or the assets", input.shader))?;
@@ -393,6 +421,9 @@ impl Shade {
             combos.insert("HDR".to_owned(), 1);
         }
 
+        apply_stock_optimizations(&pair, input, &mut combos, software);
+        let mask_region = detect_mask_region(pair.fragment.stock, &combos, bindings.hdr);
+
         let program = share.program(&pair, &combos).map_err(|e| format!("shader {}: {e}", input.shader))?;
 
         let mut samplers = Vec::new();
@@ -469,6 +500,199 @@ impl Shade {
             uses_pointer,
             has_spritesheet,
             has_video,
+            mask_region,
         })
+    }
+}
+
+fn combo_on(combos: &Combos, name: &str) -> bool {
+    combos.get(name).copied().unwrap_or(0) != 0
+}
+
+/// Whether `name` refers to a constant `0.0` (`util/black`) or `1.0` (`util/white`) stock texture.
+fn is_unit_or_zero_texture_name(name: &str) -> bool {
+    let norm = name.trim().replace('\\', "/");
+    let norm = norm.trim_end_matches(".tex").trim_end_matches(".json");
+    let norm = norm.strip_prefix("materials/").unwrap_or(norm);
+    norm.eq_ignore_ascii_case("util/black") || norm.eq_ignore_ascii_case("util/white")
+}
+
+/// Whether texture `slot` resolves to a constant `0.0` or `1.0` phase texture (`0` or `2*PI`),
+/// making `TIMEOFFSET` a mathematical identity for `sin`/`cos` phase offsets.
+fn trivial_phase_slot(textures: &[TextureChoice], declared: &Declared, slot: usize) -> bool {
+    match textures.get(slot).unwrap_or(&TextureChoice::Default) {
+        TextureChoice::Named(name) => is_unit_or_zero_texture_name(name),
+        TextureChoice::Default => declared
+            .samplers
+            .iter()
+            .find(|s| s.slot == slot)
+            .and_then(|s| s.default.as_deref())
+            .is_none_or(is_unit_or_zero_texture_name),
+        TextureChoice::Previous | TextureChoice::Buffer(_) | TextureChoice::Text(_) => false,
+    }
+}
+
+/// Applies lossless stock-shader specializations (both CPU and GPU) and safe multi-tap
+/// combo caps when running on software GL (`llvmpipe`).
+fn apply_stock_optimizations(pair: &ShaderPair, input: &PassInput<'_>, combos: &mut Combos, software: bool) {
+    match pair.fragment.stock {
+        Some(StockShader::ShakeFrag { hoist, has_timeoffset_combo, .. }) => {
+            let trivial_phase = trivial_phase_slot(input.textures, &pair.declared, 2);
+            if has_timeoffset_combo && trivial_phase {
+                combos.insert("TIMEOFFSET".to_owned(), 0);
+            }
+            if hoist
+                && pair.vertex.stock == Some(StockShader::ShakeVert)
+                && trivial_phase
+                && !combo_on(combos, "AUDIOPROCESSING")
+            {
+                combos.insert("WEPAPER_SHAKE_HOIST".to_owned(), 1);
+            }
+        }
+        Some(StockShader::PulseFrag { hoist: Some(variant), .. })
+            if pair.vertex.stock == Some(StockShader::PulseVert) && !combo_on(combos, "AUDIOPROCESSING") =>
+        {
+            combos.insert("WEPAPER_PULSE_HOIST".to_owned(), variant as i32);
+        }
+        Some(StockShader::WaterWavesFrag { has_timeoffset_combo: true, .. })
+            if trivial_phase_slot(input.textures, &pair.declared, 2) =>
+        {
+            combos.insert("TIMEOFFSET".to_owned(), 0);
+        }
+        Some(StockShader::BlurGaussianFrag) if pair.vertex.stock == Some(StockShader::BlurGaussianVert) => {
+            combos.insert("WEPAPER_BLUR_PAIRED".to_owned(), 1);
+        }
+        _ => {}
+    }
+
+    if software {
+        match pair.fragment.stock {
+            Some(StockShader::ShineCastFrag) => {
+                if let Some(samples) = combos.get_mut("SAMPLES") {
+                    *samples = (*samples).min(1);
+                }
+            }
+            Some(StockShader::GodRaysCastFrag) => {
+                if let Some(samples) = combos.get_mut("SAMPLES") {
+                    *samples = (*samples).min(0);
+                }
+            }
+            Some(
+                StockShader::BlurGaussianFrag
+                | StockShader::BlurPairedGaussianFrag
+                | StockShader::BlurRadialGaussianFrag,
+            ) => {
+                if let Some(kernel) = combos.get_mut("KERNEL")
+                    && *kernel == 0
+                {
+                    *kernel = 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Identifies verified local-mask identity shaders safe for no-op skip and scissored ping-pong.
+fn detect_mask_region(stock: Option<StockShader>, combos: &Combos, hdr: bool) -> Option<MaskRegion> {
+    match stock? {
+        StockShader::WaterWavesFrag { mask_combo, .. } => {
+            (!mask_combo || combo_on(combos, "MASK")).then_some(MaskRegion::NonZeroR(1))
+        }
+        StockShader::ShakeFrag { has_mask_combo, .. } => {
+            if has_mask_combo && combo_on(combos, "MASK") {
+                Some(MaskRegion::NonNeutralRgWithOpacity { flow: 1, opacity: 3 })
+            } else {
+                Some(MaskRegion::NonNeutralRg(1))
+            }
+        }
+        StockShader::IrisFrag { always_mix } => (combo_on(combos, "MASK")
+            && (always_mix || !combo_on(combos, "BACKGROUND")))
+        .then_some(MaskRegion::NonZeroR(1)),
+        StockShader::PulseFrag { has_mask: true, .. } => {
+            (!hdr && combo_on(combos, "MASK")).then_some(MaskRegion::NonZeroR(2))
+        }
+        StockShader::FoliageSwayFrag => {
+            (!combo_on(combos, "MODE") && combo_on(combos, "MASK")).then_some(MaskRegion::NonZeroR(1))
+        }
+        StockShader::WaterRippleFrag { mask_slot, mask_combo, has_specular } => {
+            ((!mask_combo || combo_on(combos, "MASK")) && (!has_specular || !combo_on(combos, "SPECULAR")))
+                .then_some(MaskRegion::NonZeroR(mask_slot))
+        }
+        StockShader::WaterFlowFrag => Some(MaskRegion::NonNeutralRg(1)),
+        StockShader::CloudMotionFrag | StockShader::ShimmerFrag => {
+            combo_on(combos, "MASK").then_some(MaskRegion::NonZeroR(1))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_trivial_phase_textures() {
+        assert!(is_unit_or_zero_texture_name("util/black"));
+        assert!(is_unit_or_zero_texture_name("util/white"));
+        assert!(is_unit_or_zero_texture_name("materials/util/white.tex"));
+        assert!(is_unit_or_zero_texture_name("UTIL\\BLACK.json"));
+        assert!(!is_unit_or_zero_texture_name("masks/shake_phase_1234"));
+    }
+
+    #[test]
+    fn detect_mask_region_respects_combo_and_hdr_guards() {
+        let mut c = Combos::new();
+        // iris: only identity when MASK=1 && BACKGROUND=0
+        assert_eq!(detect_mask_region(Some(StockShader::IrisFrag { always_mix: false }), &c, false), None);
+        c.insert("MASK".into(), 1);
+        assert_eq!(
+            detect_mask_region(Some(StockShader::IrisFrag { always_mix: false }), &c, false),
+            Some(MaskRegion::NonZeroR(1))
+        );
+        c.insert("BACKGROUND".into(), 1);
+        assert_eq!(detect_mask_region(Some(StockShader::IrisFrag { always_mix: false }), &c, false), None);
+
+        // pulse: disabled under HDR
+        let mut pc = Combos::new();
+        pc.insert("MASK".into(), 1);
+        assert_eq!(
+            detect_mask_region(Some(StockShader::PulseFrag { hoist: None, has_mask: true }), &pc, false),
+            Some(MaskRegion::NonZeroR(2))
+        );
+        assert_eq!(
+            detect_mask_region(Some(StockShader::PulseFrag { hoist: None, has_mask: true }), &pc, true),
+            None
+        );
+
+        // shake: flow alone vs flow + opacity mask
+        let empty = Combos::new();
+        let shake_stock =
+            Some(StockShader::ShakeFrag { hoist: true, has_timeoffset_combo: true, has_mask_combo: true });
+        assert_eq!(detect_mask_region(shake_stock, &empty, false), Some(MaskRegion::NonNeutralRg(1)));
+        assert_eq!(
+            detect_mask_region(shake_stock, &pc, false),
+            Some(MaskRegion::NonNeutralRgWithOpacity { flow: 1, opacity: 3 })
+        );
+
+        // waterripple: respects SPECULAR=1 and legacy mask slot 2
+        let mut wc = Combos::new();
+        wc.insert("SPECULAR".into(), 1);
+        assert_eq!(
+            detect_mask_region(
+                Some(StockShader::WaterRippleFrag { mask_slot: 2, mask_combo: false, has_specular: true }),
+                &empty,
+                false,
+            ),
+            Some(MaskRegion::NonZeroR(2))
+        );
+        assert_eq!(
+            detect_mask_region(
+                Some(StockShader::WaterRippleFrag { mask_slot: 2, mask_combo: false, has_specular: true }),
+                &wc,
+                false,
+            ),
+            None
+        );
     }
 }

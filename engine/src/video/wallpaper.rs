@@ -143,6 +143,21 @@ impl VideoInstance {
         self.hold.set_paused(paused);
     }
 
+    /// The last stream serial drawn or presented by this instance.
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// Records that this instance has presented stream frame `serial` (used on zero-copy CPU paths).
+    pub fn mark_seen(&mut self, serial: u64) {
+        self.seen = serial;
+    }
+
+    /// Whether the underlying stream has a decoded frame waiting to be rendered.
+    pub fn has_fresh_frame(&self) -> bool {
+        self.hold.stream.borrow().has_fresh_frame()
+    }
+
     /// Polls a software video stream and reports whether this instance has a frame to
     /// present (a newer frame than last seen, or `force` with a frame ready).
     pub fn poll_cpu(&mut self, force: bool) -> bool {
@@ -169,7 +184,30 @@ impl VideoInstance {
         force: bool,
     ) -> bool {
         let mut stream = self.hold.stream.borrow_mut();
-        stream.poll_or_redraw(force);
+        if !stream.is_software() && stream.holder_count() == 1 && self.frame == crate::Frame::default() {
+            stream.drain_events();
+            let reuse_offscreen = to.is_some() && stream.has_frame();
+            if !reuse_offscreen && stream.direct_fill_ready(self.fill) {
+                self.quad = None;
+                let need_draw = force || stream.serial() != self.seen;
+                if stream.render_direct_to(to, size, self.fill, need_draw) {
+                    self.seen = stream.serial();
+                    return true;
+                }
+                return false;
+            }
+            // Queue the desired fill asynchronously and fall back to the offscreen quad
+            // for this draw so single-frame renders and paused fill edits never race mpv.
+            stream.sync_mpv_fill(self.fill);
+        }
+        if stream.is_software() {
+            let missing = stream.serial() > 0 && stream.cpu_frame().is_none();
+            stream.poll_or_redraw(force || missing);
+            stream.ensure_gl_texture(&engine.gl);
+        } else {
+            let missing = stream.serial() > 0 && stream.texture().is_none();
+            stream.poll_or_redraw(force || missing);
+        }
         let serial = stream.serial();
         let (Some(texture), Some(video)) = (stream.texture(), stream.size()) else { return false };
         if serial == self.seen && !force {

@@ -17,6 +17,7 @@ mod lighting;
 mod prelude;
 mod repair;
 mod source;
+mod stock;
 mod typed;
 mod varyings;
 
@@ -27,3 +28,4 @@ pub use declared::{ComboDecl, Declared, SamplerDecl, UniformDecl};
 pub const TEXTURE_SLOTS: usize = 16;
 pub use repair::{repair, repair_link};
 pub use source::{Combos, Source, Stage};
+pub use stock::{PulseVariant, StockShader};
