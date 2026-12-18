@@ -96,8 +96,9 @@ impl Job {
     }
 }
 
-/// The ffmpeg arguments that cut `source` down to `limits`.
-pub(crate) fn arguments(source: &Path, part: &Path, limits: Limits) -> Vec<String> {
+/// The ffmpeg arguments that cut `source` down to `limits`, using at most `threads` threads
+/// (`0` defaults to 4).
+pub(crate) fn arguments(source: &Path, part: &Path, limits: Limits, threads: u32) -> Vec<String> {
     let mut filters = Vec::new();
     if limits.max_width > 0 {
         // Never upscale; keep the height even, as the encoder requires.
@@ -106,8 +107,9 @@ pub(crate) fn arguments(source: &Path, part: &Path, limits: Limits) -> Vec<Strin
     if limits.max_fps > 0.0 {
         filters.push(format!("fps='min({:.3},source_fps)'", limits.max_fps));
     }
+    let threads = if threads == 0 { 4 } else { threads.clamp(1, 4) }.to_string();
     let mut args: Vec<String> =
-        ["-nostdin", "-v", "error", "-y", "-threads", "4", "-i"].map(str::to_owned).into();
+        ["-nostdin", "-v", "error", "-y", "-threads", &threads, "-i"].map(str::to_owned).into();
     args.push(source.to_string_lossy().into_owned());
     if !filters.is_empty() {
         args.extend(["-vf".to_owned(), filters.join(",")]);
@@ -138,14 +140,14 @@ pub(crate) fn arguments(source: &Path, part: &Path, limits: Limits) -> Vec<Strin
 }
 
 /// Starts re-encoding `source` into `target`. `None` when ffmpeg cannot be started.
-pub(crate) fn start(source: &Path, target: &Path, limits: Limits) -> Option<Job> {
+pub(crate) fn start(source: &Path, target: &Path, limits: Limits, threads: u32) -> Option<Job> {
     std::fs::create_dir_all(target.parent()?).ok()?;
     clear_abandoned(target.parent()?);
     // Unique to this process: two daemons never write the same partial file.
     let part = target.with_extension(format!("{}.part", std::process::id()));
     let mut command = Command::new("ffmpeg");
     command
-        .args(arguments(source, &part, limits))
+        .args(arguments(source, &part, limits, threads))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -247,8 +249,10 @@ mod tests {
             Path::new("/in.mp4"),
             Path::new("/out.part"),
             Limits { max_width: 2560, max_fps: 30.0 },
+            2,
         );
         let line = args.join(" ");
+        assert!(line.contains("-threads 2"));
         assert!(line.contains("scale='min(2560,iw)':-2") && line.contains("fps='min(30.000,source_fps)'"));
         assert!(
             line.contains("-tune fastdecode")
@@ -257,8 +261,9 @@ mod tests {
                 && line.ends_with("/out.part")
         );
         let plain =
-            arguments(Path::new("/in.mp4"), Path::new("/out.part"), Limits { max_width: 0, max_fps: 0.0 })
+            arguments(Path::new("/in.mp4"), Path::new("/out.part"), Limits { max_width: 0, max_fps: 0.0 }, 0)
                 .join(" ");
+        assert!(plain.contains("-threads 4"));
         assert!(!plain.contains("-vf"), "no limits, no filters");
     }
 }

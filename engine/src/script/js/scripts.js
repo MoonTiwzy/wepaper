@@ -179,17 +179,36 @@
 			}
 			return changed;
 		},
-		// Takes in the environment. With `advance` a new frame starts, and the answer is
-		// whether the screen changed size since the one before.
-		environment(numbers, cursorDown, advance) {
-			const resized = advance && env.frame > 0 && (env.screenWidth !== numbers[5] || env.screenHeight !== numbers[6]);
-			[env.time, env.frametime, env.timeOfDay, env.canvasWidth, env.canvasHeight, env.screenWidth, env.screenHeight, env.cursorX, env.cursorY, env.pointerX, env.pointerY] = numbers;
+		// Takes in the environment as positional arguments (no per-frame array allocation).
+		// With `advance` a new frame starts, and the answer is whether the screen changed
+		// size since the one before.
+		environment(
+			time, frametime, timeOfDay,
+			canvasWidth, canvasHeight,
+			screenWidth, screenHeight,
+			cursorX, cursorY,
+			pointerX, pointerY,
+			cursorDown, advance
+		) {
+			const resized = advance && env.frame > 0 && (env.screenWidth !== screenWidth || env.screenHeight !== screenHeight);
+			env.time = time;
+			env.frametime = frametime;
+			env.timeOfDay = timeOfDay;
+			env.canvasWidth = canvasWidth;
+			env.canvasHeight = canvasHeight;
+			env.screenWidth = screenWidth;
+			env.screenHeight = screenHeight;
+			env.cursorX = cursorX;
+			env.cursorY = cursorY;
+			env.pointerX = pointerX;
+			env.pointerY = pointerY;
 			env.cursorDown = cursorDown;
 			if (advance) env.frame += 1;
 			return resized;
 		},
 		audio: we.audio,
 		tick: we.tick,
+		nextTimer: we.nextTimer,
 		current: () => (we.current ? we.current.id : -1),
 	};
 })

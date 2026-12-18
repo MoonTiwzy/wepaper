@@ -8,7 +8,7 @@ use wepaper_json::{Map, Value, obj};
 
 use crate::doc::{FromDoc, PropertyKind, typed_flag, typed_floats};
 
-use super::bindings::{Change, SceneField, Slot};
+use super::bindings::{Change, SceneField, Slot, SmallFloats};
 use super::shade::Shade;
 use super::{LayerKind, SceneInstance, Step};
 
@@ -176,7 +176,7 @@ impl SceneInstance {
                     .ok_or_else(|| format!("the scene has no value \"{name}\""))?;
                 if field.is_flag() {
                     let on = typed_flag(value).ok_or("expected true or false")?;
-                    if field == SceneField::Bloom && on && self.bloom.is_none() {
+                    if field == SceneField::Bloom && on && self.bloom.is_none() && self.hdr_bloom.is_none() {
                         return Err("the scene was made without bloom".to_owned());
                     }
                     self.apply(Change::Flag(Slot::Scene(field), on));
@@ -186,7 +186,7 @@ impl SceneInstance {
                     if let [one] = numbers[..] {
                         numbers = vec![one; 3];
                     }
-                    self.apply(Change::Floats(Slot::Scene(field), numbers));
+                    self.apply(Change::Floats(Slot::Scene(field), SmallFloats::from_vec(numbers)));
                 }
                 Ok(())
             }
@@ -201,7 +201,7 @@ impl SceneInstance {
                 let index = id
                     .parse::<i64>()
                     .ok()
-                    .and_then(|id| self.layers.iter().position(|l| l.id == id))
+                    .and_then(|id| self.layers_by_id.get(&id).copied())
                     .ok_or_else(|| format!("no layer with id {id}"))?;
                 let layer = &mut self.layers[index];
                 let flag = || typed_flag(value).ok_or_else(|| "expected true or false".to_owned());
@@ -221,11 +221,24 @@ impl SceneInstance {
                         .copied()
                         .ok_or_else(|| "expected a number".to_owned())
                 };
+                let mut transform_changed = false;
                 match rest {
-                    ["visible"] => layer.visible = flag()?,
-                    ["origin"] => layer.origin = three()?,
-                    ["scale"] => layer.scale = three()?,
-                    ["angles"] => layer.angles = three()?,
+                    ["visible"] => {
+                        layer.visible = flag()?;
+                        transform_changed = true;
+                    }
+                    ["origin"] => {
+                        layer.origin = three()?;
+                        transform_changed = true;
+                    }
+                    ["scale"] => {
+                        layer.scale = three()?;
+                        transform_changed = true;
+                    }
+                    ["angles"] => {
+                        layer.angles = three()?;
+                        transform_changed = true;
+                    }
                     ["parallax_depth"] => {
                         let depth = three()?;
                         layer.parallax_depth = [depth[0], depth[1]];
@@ -285,20 +298,25 @@ impl SceneInstance {
                         };
                         let text = image.text.as_mut().ok_or_else(|| format!("layer {id} has no text"))?;
                         text.text = String::from_doc(value).ok_or("expected text")?;
+                        text.static_text = false;
                         text.dirty = true;
                     }
                     ["effects", effect, "visible"] => {
                         let LayerKind::Image(image) = &mut layer.kind else {
                             return Err(format!("layer {id} has no effects"));
                         };
-                        let effect = effect
+                        let found = effect
                             .parse::<usize>()
                             .ok()
                             .and_then(|n| image.effects.get_mut(n))
                             .ok_or_else(|| format!("layer {id} has no effect {effect}"))?;
-                        effect.visible = flag()?;
+                        found.visible = flag()?;
+                        image.effects_dirty = true;
                     }
                     _ => return Err(format!("layers/{id}/{} cannot be set", rest.join("/"))),
+                }
+                if transform_changed {
+                    self.transforms_dirty = true;
                 }
                 if rest == ["volume"] {
                     // The player hears of its layer's new volume.

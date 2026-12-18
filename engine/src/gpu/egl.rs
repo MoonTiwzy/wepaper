@@ -13,6 +13,9 @@ const PLATFORM_DEVICE: egl::Enum = 0x313F;
 const PLATFORM_SURFACELESS: egl::Enum = 0x31DD;
 const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
 const DRM_DEVICE_FILE: egl::Int = 0x3233;
+/// `EGL_EXT_pixel_format_float`: tells fixed-point configs apart from FP16/FP32 ones.
+const COLOR_COMPONENT_TYPE_EXT: egl::Int = 0x3339;
+const COLOR_COMPONENT_TYPE_FIXED_EXT: egl::Int = 0x333A;
 
 /// The process's OpenGL context and the display it lives on.
 pub struct Context {
@@ -62,6 +65,28 @@ impl Context {
         Err(GpuError(format!("no GPU gave an OpenGL 3.3 context ({})", errors.join("; "))))
     }
 
+    /// A surfaceless software OpenGL context (`llvmpipe` / `softpipe` / `swrast`).
+    ///
+    /// Uses `EGL_MESA_platform_surfaceless` alone and never enumerates DRM devices or
+    /// opens a Wayland EGL display, so hardware GPUs are never touched. Refuses any
+    /// context whose `GL_RENDERER` is not a software rasteriser.
+    pub fn software() -> Result<Self, GpuError> {
+        let egl = load()?;
+        // SAFETY: the surfaceless platform takes no native display.
+        let display = unsafe {
+            egl.get_platform_display(PLATFORM_SURFACELESS, std::ptr::null_mut(), &[egl::ATTRIB_NONE])
+        }
+        .map_err(|e| fail("no surfaceless EGL display for software rendering", e))?;
+        let context = Self::on_display(egl, display, false, "software".to_owned())?;
+        if !context.gl.caps().software {
+            return Err(GpuError(format!(
+                "software rendering requested, but EGL returned a hardware GPU ({})",
+                context.gl.caps().renderer
+            )));
+        }
+        Ok(context)
+    }
+
     /// A context on a Wayland connection.
     ///
     /// # Safety
@@ -100,10 +125,7 @@ impl Context {
             egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
             egl::NONE,
         ];
-        let config = egl
-            .choose_first_config(display, &config_attributes)
-            .map_err(|e| fail("eglChooseConfig", e))?
-            .ok_or_else(|| GpuError("no matching EGL config".to_owned()))?;
+        let config = choose_minimal_config(&egl, display, &config_attributes, window)?;
         // A compatibility context draws exactly like a core one and, on drivers that
         // have it, also compiles shaders leniently. Core is the fallback.
         let attributes = |profile: egl::Int| {
@@ -283,6 +305,95 @@ fn headless_displays(egl: &Egl, wanted: Option<&str>) -> Vec<(egl::Display, Stri
     displays
 }
 
+/// Attributes of a candidate EGL config used to pick the leanest 8-bit surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigDesc {
+    red: i32,
+    green: i32,
+    blue: i32,
+    alpha: i32,
+    depth: i32,
+    stencil: i32,
+    sample_buffers: i32,
+    samples: i32,
+    float: bool,
+}
+
+/// Picks the smallest fixed-point 8-bit config: no depth, no stencil, no MSAA, and
+/// no alpha on window surfaces (`XRGB8888`, falling back to `ARGB8888`).
+///
+/// `eglChooseConfig` sorts larger R+G+B ahead of smaller buffers, which lets drivers
+/// hand back 10-bit, FP16 or depth+stencil configs when only `R8/G8/B8` is asked for.
+fn pick_config_index(candidates: &[ConfigDesc], window: bool) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, cfg)| {
+            let not_fixed = i32::from(cfg.float);
+            let not_exact_rgb8 = i32::from(!(cfg.red == 8 && cfg.green == 8 && cfg.blue == 8));
+            let alpha_rank = if window {
+                match cfg.alpha {
+                    0 => 0,
+                    8 => 1,
+                    _ => 2,
+                }
+            } else {
+                i32::from(cfg.alpha != 0)
+            };
+            (
+                not_fixed,
+                not_exact_rgb8,
+                cfg.depth.max(0) + cfg.stencil.max(0),
+                cfg.sample_buffers.max(0),
+                cfg.samples.max(0),
+                alpha_rank,
+                cfg.red + cfg.green + cfg.blue + cfg.alpha,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
+fn choose_minimal_config(
+    egl: &Egl,
+    display: egl::Display,
+    attributes: &[egl::Int],
+    window: bool,
+) -> Result<egl::Config, GpuError> {
+    let count = egl.matching_config_count(display, attributes).map_err(|e| fail("eglChooseConfig", e))?;
+    if count == 0 {
+        return Err(GpuError("no matching EGL config".to_owned()));
+    }
+    let mut configs = Vec::with_capacity(count);
+    egl.choose_config(display, attributes, &mut configs).map_err(|e| fail("eglChooseConfig", e))?;
+    if configs.is_empty() {
+        return Err(GpuError("no matching EGL config".to_owned()));
+    }
+    let attr = |config: egl::Config, name: egl::Int| -> i32 {
+        egl.get_config_attrib(display, config, name).unwrap_or(0)
+    };
+    let descs: Vec<ConfigDesc> = configs
+        .iter()
+        .map(|&config| {
+            let float = egl
+                .get_config_attrib(display, config, COLOR_COMPONENT_TYPE_EXT)
+                .is_ok_and(|kind| kind != COLOR_COMPONENT_TYPE_FIXED_EXT);
+            ConfigDesc {
+                red: attr(config, egl::RED_SIZE),
+                green: attr(config, egl::GREEN_SIZE),
+                blue: attr(config, egl::BLUE_SIZE),
+                alpha: attr(config, egl::ALPHA_SIZE),
+                depth: attr(config, egl::DEPTH_SIZE),
+                stencil: attr(config, egl::STENCIL_SIZE),
+                sample_buffers: attr(config, egl::SAMPLE_BUFFERS),
+                samples: attr(config, egl::SAMPLES),
+                float,
+            }
+        })
+        .collect();
+    let chosen = pick_config_index(&descs, window).unwrap_or(0);
+    Ok(configs[chosen])
+}
+
 /// Whether two DRM nodes (`card1`, `renderD128`) belong to one GPU.
 fn same_gpu(a: &str, b: &str) -> bool {
     let device = |node: &str| {
@@ -294,7 +405,35 @@ fn same_gpu(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{nvidia_surfaces, version_hoards};
+    use super::{ConfigDesc, nvidia_surfaces, pick_config_index, version_hoards};
+
+    #[test]
+    fn minimal_config_avoids_float_wide_depth_stencil_msaa_and_alpha() {
+        let base = ConfigDesc {
+            red: 8,
+            green: 8,
+            blue: 8,
+            alpha: 0,
+            depth: 0,
+            stencil: 0,
+            sample_buffers: 0,
+            samples: 0,
+            float: false,
+        };
+        let configs = [
+            ConfigDesc { red: 16, green: 16, blue: 16, alpha: 16, float: true, ..base },
+            ConfigDesc { red: 10, green: 10, blue: 10, alpha: 2, ..base },
+            ConfigDesc { alpha: 8, depth: 24, stencil: 8, ..base },
+            ConfigDesc { alpha: 0, samples: 4, sample_buffers: 1, ..base },
+            ConfigDesc { alpha: 8, ..base },
+            base,
+        ];
+        assert_eq!(pick_config_index(&configs, true), Some(5));
+        // Without an alpha=0 config, falls back to clean 8-8-8-8 with no depth/stencil/MSAA.
+        assert_eq!(pick_config_index(&configs[..5], true), Some(4));
+        // Empty list returns None.
+        assert_eq!(pick_config_index(&[], true), None);
+    }
 
     #[test]
     fn the_library_that_keeps_releases_is_told_by_its_file() {

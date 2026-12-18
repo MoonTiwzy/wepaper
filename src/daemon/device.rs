@@ -171,15 +171,6 @@ pub fn specs(config: &Value, overrides: &Map) -> BTreeMap<String, Spec> {
     found
 }
 
-/// RGB from RGBA: what the program gets.
-pub fn rgb_of(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for pixel in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&pixel[..3]);
-    }
-    rgb
-}
-
 /// A change of wallpaper under way: the frames that come are mixed with what the
 /// device showed before it.
 struct Fade {
@@ -198,25 +189,37 @@ struct Parcel {
     frame: Option<Vec<u8>>,
     /// The frame the program was given last: what the device shows.
     shown: Option<Vec<u8>>,
+    /// One recycled frame buffer so steady-state frames avoid per-frame mmap/munmap.
+    spare: Option<Vec<u8>>,
     fade: Option<Fade>,
     /// Frames the program was given since it was started.
     sent: u64,
 }
 
 impl Parcel {
-    /// Takes the newest frame; one still waiting is dropped for it. While the
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare.as_ref().is_none_or(|existing| existing.capacity() < buf.capacity()) {
+            self.spare = Some(buf);
+        }
+    }
+
+    /// Takes the newest frame; one still waiting is recycled for reuse. While the
     /// wallpaper changes, the frame is mixed with what the device showed before.
-    fn take(&mut self, mut frame: Vec<u8>, now: Instant) {
+    /// Returns whether a fade is still active.
+    fn take(&mut self, mut frame: Vec<u8>, now: Instant) -> bool {
         if let Some(fade) = &mut self.fade {
             let began = *fade.began.get_or_insert(now);
             let amount = fade::eased(now.duration_since(began), fade.lasts);
-            if amount >= 1.0 || fade.from.len() != frame.len() {
+            if amount >= 1.0 - 1.0 / 512.0 || fade.from.len() != frame.len() {
                 self.fade = None;
             } else {
                 fade::mix(&mut frame, &fade.from, amount);
             }
         }
-        self.frame = Some(frame);
+        if let Some(dropped) = self.frame.replace(frame) {
+            self.recycle(dropped);
+        }
+        self.fade.is_some()
     }
 }
 
@@ -229,6 +232,8 @@ impl Parcel {
 struct Post {
     parcel: Mutex<Parcel>,
     wake: Condvar,
+    /// Lock-free mirror of `parcel.fade.is_some()` for the daemon draw loop.
+    fading: AtomicBool,
 }
 
 impl Post {
@@ -237,8 +242,21 @@ impl Post {
     }
 
     fn put(&self, frame: Vec<u8>) {
-        self.open().take(frame, Instant::now());
+        let still_fading = self.open().take(frame, Instant::now());
+        self.fading.store(still_fading, Ordering::Relaxed);
         self.wake.notify_all();
+    }
+
+    /// Returns a recycled buffer sized to `size` bytes, or allocates a new one.
+    fn take_spare(&self, size: usize) -> Vec<u8> {
+        let recycled = self.open().spare.take();
+        match recycled {
+            Some(mut buf) if buf.capacity() >= size && buf.capacity() <= size.saturating_mul(2) => {
+                buf.resize(size, 0);
+                buf
+            }
+            _ => vec![0u8; size],
+        }
     }
 }
 
@@ -289,6 +307,12 @@ impl Sink {
     fn start(name: &str, spec: &Spec, socket: &Path, post: &Arc<Post>) -> Result<Self, String> {
         let mut child = spawn(name, spec, socket)?;
         let mut input = child.stdin.take().ok_or("the program has no standard input")?;
+        let frame_bytes = spec.size.0 as usize * spec.size.1 as usize * 3;
+        // Larger pipe buffer: fewer write/read context switches per frame.
+        // SAFETY: sets the size of a pipe descriptor owned by `input`; refusal changes nothing.
+        unsafe {
+            libc::fcntl(input.as_raw_fd(), libc::F_SETPIPE_SZ, frame_bytes.min(1 << 20) as libc::c_int)
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let broken = Arc::new(AtomicBool::new(false));
         let (theirs, stop, flag) = (post.clone(), closed.clone(), broken.clone());
@@ -314,12 +338,18 @@ impl Sink {
                     if written.is_err() {
                         // The program is gone. The frame it did not take is the
                         // next program's first, unless a newer one came meanwhile.
-                        parcel.frame.get_or_insert(frame);
+                        if parcel.frame.is_none() {
+                            parcel.frame = Some(frame);
+                        } else {
+                            parcel.recycle(frame);
+                        }
                         flag.store(true, Ordering::Relaxed);
                         return;
                     }
                     parcel.sent += 1;
-                    parcel.shown = Some(frame);
+                    if let Some(previous) = parcel.shown.replace(frame) {
+                        parcel.recycle(previous);
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -372,15 +402,25 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
 fn relay(pipe: OwnedFd, size: usize, post: &Post, stopped: &AtomicBool) {
     let mut pipe = std::fs::File::from(pipe);
     loop {
-        let mut frame = vec![0u8; size];
+        if stopped.load(Ordering::Relaxed) {
+            let mut drain = [0u8; 64 * 1024];
+            while matches!(pipe.read(&mut drain), Ok(1..)) {}
+            return;
+        }
+        let mut frame = post.take_spare(size);
         if pipe.read_exact(&mut frame).is_err() {
             return;
         }
         let mut parcel = post.open();
         if stopped.load(Ordering::Relaxed) {
-            continue;
+            parcel.recycle(frame);
+            drop(parcel);
+            let mut drain = [0u8; 64 * 1024];
+            while matches!(pipe.read(&mut drain), Ok(1..)) {}
+            return;
         }
-        parcel.take(frame, Instant::now());
+        let still_fading = parcel.take(frame, Instant::now());
+        post.fading.store(still_fading, Ordering::Relaxed);
         drop(parcel);
         post.wake.notify_all();
     }
@@ -403,6 +443,8 @@ pub struct Device {
     pub spec: Spec,
     /// What its frames are read back from.
     pub frame: Option<gpu::Target>,
+    /// Reused RGBA scratch buffer for GL readback.
+    rgba_scratch: Vec<u8>,
     /// Where its frames wait for its program, whoever draws them.
     post: Arc<Post>,
     sink: Option<Sink>,
@@ -426,6 +468,7 @@ impl Device {
             name,
             spec,
             frame: None,
+            rgba_scratch: Vec::new(),
             post: Arc::new(Post::default()),
             sink: None,
             relay: None,
@@ -434,6 +477,28 @@ impl Device {
             retry_at: Instant::now(),
             backoff: Duration::from_secs(1),
         }
+    }
+
+    /// Size of one raw RGB frame in bytes.
+    pub fn frame_bytes(&self) -> usize {
+        self.spec.size.0 as usize * self.spec.size.1 as usize * 3
+    }
+
+    /// Whether a wallpaper crossfade is still in progress on this device.
+    pub fn fading(&self) -> bool {
+        self.post.fading.load(Ordering::Relaxed)
+    }
+
+    /// Drops transient GPU/CPU render buffers and any active fade while keeping the
+    /// program running with its last shown frame (e.g. on pause or switch to plugin).
+    /// Call with the GL context current if `self.frame` may be `Some`.
+    pub fn release_buffers(&mut self) {
+        self.frame = None;
+        self.rgba_scratch = Vec::new();
+        let mut parcel = self.post.open();
+        parcel.fade = None;
+        parcel.spare = None;
+        self.post.fading.store(false, Ordering::Relaxed);
     }
 
     /// The buffer its frames are drawn into, at its size.
@@ -451,6 +516,43 @@ impl Device {
     pub fn send(&mut self, rgb: Vec<u8>, socket: &Path) {
         self.run(socket);
         self.post.put(rgb);
+    }
+
+    /// Reads the device's offscreen GL target into a recycled RGB buffer (fusing Y-flip
+    /// and RGBA->RGB strip) and queues it for the program.
+    pub fn send_target(&mut self, socket: &Path) {
+        let Some(target) = self.frame.as_ref() else { return };
+        let mut rgb = self.post.take_spare(self.frame_bytes());
+        target.read_rgb_into(&mut self.rgba_scratch, &mut rgb);
+        self.send(rgb, socket);
+    }
+
+    /// Cuts a strided CPU `BGRA`/`BGRX` frame directly into a recycled RGB buffer,
+    /// applies `look` on the CPU when needed, and queues it for the program (zero VRAM).
+    pub fn send_bgra(
+        &mut self,
+        bgra: &[u8],
+        src_size: (u32, u32),
+        src_stride: usize,
+        fill: wepaper_engine::Fill,
+        look: &super::look::Look,
+        socket: &Path,
+    ) {
+        let fit = match fill {
+            wepaper_engine::Fill::Cover => wepaper_ipc::Fit::Cover,
+            wepaper_engine::Fill::Contain => wepaper_ipc::Fit::Contain,
+            wepaper_engine::Fill::Stretch => wepaper_ipc::Fit::Stretch,
+        };
+        let frame = look.frame();
+        let framing =
+            wepaper_ipc::Framing { zoom: frame.zoom, shift_x: frame.shift[0], shift_y: frame.shift[1] };
+        let mut rgb = self.post.take_spare(self.frame_bytes());
+        wepaper_ipc::Cut::new(src_size, self.spec.size, fit, framing)
+            .apply_bgra_to_rgb_strided(bgra, src_stride, &mut rgb);
+        if !look.plain_picture() {
+            super::look::apply_cpu_rgb(&mut rgb, self.spec.size.0, look);
+        }
+        self.send(rgb, socket);
     }
 
     /// Starts the program when it does not run and is not being given a rest
@@ -519,6 +621,7 @@ impl Device {
         let mut parcel = self.post.open();
         let from = parcel.frame.clone().or_else(|| parcel.shown.clone());
         parcel.fade = from.filter(|_| !lasts.is_zero()).map(|from| Fade { from, lasts, began: None });
+        self.post.fading.store(parcel.fade.is_some(), Ordering::Relaxed);
     }
 
     /// A program whose input was closed: it has three seconds to end.
@@ -544,6 +647,8 @@ impl Device {
     /// What it showed is forgotten with it.
     pub fn stop(&mut self) {
         self.unfeed();
+        self.frame = None;
+        self.rgba_scratch = Vec::new();
         if let Some(mut sink) = self.sink.take() {
             log::info!("{}: its program is stopped", self.name);
             if let Some(child) = sink.close() {
@@ -551,6 +656,7 @@ impl Device {
             }
         }
         *self.post.open() = Parcel::default();
+        self.post.fading.store(false, Ordering::Relaxed);
         self.error = None;
         self.backoff = Duration::from_secs(1);
         self.retry_at = Instant::now();
@@ -658,11 +764,6 @@ mod tests {
         assert_eq!(found.keys().collect::<Vec<_>>(), ["new", "panel"]);
         assert_eq!((found["panel"].size, found["panel"].fps), ((240, 240), 10));
         assert!(!found["new"].enabled, "a device that is off is still a device");
-    }
-
-    #[test]
-    fn frames_are_three_bytes_a_pixel() {
-        assert_eq!(rgb_of(&[1, 2, 3, 255, 4, 5, 6, 0]), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -833,8 +934,43 @@ mod tests {
         assert!(device.post.open().fade.is_none(), "no time to take");
         device.turn(Duration::from_millis(400));
         assert!(device.post.open().fade.is_some());
+        assert!(device.fading());
+        device.release_buffers();
+        assert!(!device.fading());
+        assert!(device.post.open().fade.is_none());
+        assert!(device.post.open().shown.is_some(), "release_buffers keeps the shown frame");
         device.stop();
         assert!(device.post.open().shown.is_none(), "what a stopped device showed is forgotten");
+        assert!(!device.fading());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spare_buffers_recycle_without_reallocating() {
+        let (device, dir, _) = recorded("recycle");
+        let size = device.frame_bytes();
+        let buf1 = device.post.take_spare(size);
+        let ptr1 = buf1.as_ptr();
+        device.post.put(buf1);
+        let buf2 = device.post.take_spare(size);
+        // Overwriting an unread frame puts buf1 back into spare.
+        device.post.put(buf2);
+        let recycled = device.post.take_spare(size);
+        assert_eq!(recycled.as_ptr(), ptr1, "overwritten frame buffer is recycled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn send_bgra_cuts_strided_frames_and_applies_cpu_look() {
+        let (mut device, dir, out) = recorded("bgra");
+        let nowhere = Path::new("/nowhere");
+        // 2x1 strided BGRX (12 bytes stride): red (B=0,G=0,R=200), blue (B=200,G=0,R=0) + 4 pad bytes.
+        let src = [0u8, 0, 200, 0, 200, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD];
+        let look = super::super::look::Look { flip: true, brightness: 0.5, ..Default::default() };
+        device.send_bgra(&src, (2, 1), 12, wepaper_engine::Fill::Stretch, &look, nowhere);
+        // Flipped and halved brightness: blue first [0, 0, 100], then red [100, 0, 0].
+        assert!(reads(&out, &[0, 0, 100, 100, 0, 0]), "{:?}", std::fs::read(&out));
+        device.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

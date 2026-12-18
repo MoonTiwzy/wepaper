@@ -16,8 +16,11 @@ use crate::script::{
     Binding, CursorEvent, Datum, Environment, Field, Handler, Host, LayerId, MediaEvent, Runtime, ScriptId,
 };
 
-use super::bindings::{Change, PuppetField, SceneField, Scripted, Slot};
+use super::bindings::{Change, PuppetField, SceneField, Scripted, Slot, SmallFloats};
 use super::{FrameInput, LayerKind, SceneInstance};
+
+/// How many script frames pass between periodic QuickJS GC sweeps.
+const GC_INTERVAL_FRAMES: u32 = 3600;
 
 /// A script and the value it drives.
 struct Attached {
@@ -31,6 +34,10 @@ struct Attached {
 pub(crate) struct Scripts {
     runtime: Runtime,
     attached: Vec<Attached>,
+    /// Precomputed subset of `attached` that export `update()`.
+    updaters: Vec<(ScriptId, Slot)>,
+    /// Precomputed sorted, deduplicated layer indices watched by cursor scripts.
+    watched_layers: Vec<usize>,
     /// What scripts keep in `localStorage`, for as long as the scene plays.
     storage: HashMap<String, String>,
     /// Where the pointer was last frame, and whether its button was down.
@@ -40,10 +47,14 @@ pub(crate) struct Scripts {
     pressed: Option<usize>,
     /// Whether any script handles events that need the layer under the pointer.
     watches_layers: bool,
+    /// Whether any script exports `cursorMove`.
+    handles_cursor_move: bool,
     /// Whether any script handles what the system's media player does.
     hears_media: bool,
     /// The state of the media player the scripts were last told: its serial.
     media_told: u64,
+    /// Frame counter for periodic QuickJS GC sweeps.
+    gc_frames: u32,
 }
 
 impl Scripts {
@@ -55,6 +66,26 @@ impl Scripts {
     /// Whether a script asked for the audio spectrum.
     pub(crate) fn wants_audio(&self) -> bool {
         self.runtime.wants_audio()
+    }
+
+    /// Whether any still-enabled script runs an `update()` hook every frame.
+    pub(crate) fn has_updaters(&self) -> bool {
+        self.updaters.iter().any(|&(id, _)| self.runtime.has_update(id))
+    }
+
+    /// Whether any script listens to pointer movement or layer hover/clicks.
+    pub(crate) fn watches_pointer(&self) -> bool {
+        self.watches_layers || self.handles_cursor_move
+    }
+
+    /// Earliest scheduled JS timer wake-up in scene time (`now` + remaining duration).
+    pub(crate) fn next_wake(&self, now: f64) -> Option<f64> {
+        self.runtime.next_timer().map(|remaining| now + remaining.as_secs_f64())
+    }
+
+    /// Runs QuickJS garbage collection (called on pause and periodically).
+    pub(crate) fn run_gc(&self) {
+        self.runtime.run_gc();
     }
 }
 
@@ -201,11 +232,15 @@ impl SceneInstance {
         if let Slot::Instance(layer, which) = slot {
             if let Some(LayerKind::Particles(particles)) =
                 self.layers.get_mut(layer).map(|layer| &mut layer.kind)
-                && let Some(floats) = value.floats()
-                && floats.iter().all(|number| number.is_finite())
+                && let Some(raw) = value.floats()
+                && raw.iter().all(|number| number.is_finite())
             {
-                let floats: Vec<f32> = floats.iter().map(|number| *number as f32).collect();
-                particles.set_scripted(which, &floats);
+                let mut stack = [0.0f32; 4];
+                let count = raw.len().min(4);
+                for (dst, src) in stack[..count].iter_mut().zip(raw.iter()) {
+                    *dst = *src as f32;
+                }
+                particles.set_scripted(which, &stack[..count]);
             }
             return;
         }
@@ -222,17 +257,23 @@ impl SceneInstance {
                 _ => return,
             }
         } else {
-            let Some(floats) = value.floats() else { return };
-            let mut floats: Vec<f32> = floats.iter().map(|number| *number as f32).collect();
-            if floats.iter().any(|number| !number.is_finite()) {
+            let Some(raw) = value.floats() else { return };
+            if raw.iter().any(|number| !number.is_finite()) {
                 return;
             }
+            let mut stack = [0.0f32; 4];
+            let count = raw.len().min(4);
+            for (dst, src) in stack[..count].iter_mut().zip(raw.iter()) {
+                *dst = *src as f32;
+            }
+            let mut floats = SmallFloats::from_slice(&stack[..count]);
             match slot {
                 Slot::LayerAngles(_) => floats.iter_mut().for_each(|angle| *angle = angle.to_radians()),
                 // A shader constant keeps its width whatever a script returns.
                 Slot::Value(index) => {
                     let Some(width) = self.bindings.values.get(index).map(Vec::len) else { return };
-                    floats.resize(width, floats.last().copied().unwrap_or(0.0));
+                    let fill = floats.last().copied().unwrap_or(0.0);
+                    floats.resize(width, fill);
                 }
                 _ => {}
             }
@@ -272,15 +313,19 @@ impl SceneInstance {
         let mut scripts = Scripts {
             runtime,
             attached: Vec::with_capacity(scripted.len()),
+            updaters: Vec::new(),
+            watched_layers: Vec::new(),
             storage: HashMap::new(),
             pointer: ([0.5, 0.5], false),
             over: None,
             pressed: None,
             watches_layers: false,
+            handles_cursor_move: false,
             hears_media: false,
             media_told: 0,
+            gc_frames: 0,
         };
-        let environment = self.script_environment(&FrameInput::default(), 0.0, None);
+        let environment = self.script_environment(&FrameInput::default(), 0.0, None, false);
         let mut failed = 0;
         {
             let Scripts { runtime, attached, storage, .. } = &mut scripts;
@@ -312,6 +357,16 @@ impl SceneInstance {
         if failed > 0 {
             self.skipped.push(format!("{failed} of {} scripts could not be loaded", scripted.len()));
         }
+        scripts.updaters = scripts
+            .attached
+            .iter()
+            .filter(|a| scripts.runtime.has_update(a.id))
+            .map(|a| (a.id, a.slot))
+            .collect();
+        let mut watched: Vec<usize> = scripts.attached.iter().filter_map(|a| self.layer_of(a.slot)).collect();
+        watched.sort_unstable();
+        watched.dedup();
+        scripts.watched_layers = watched;
         scripts.watches_layers = [
             Handler::CursorEnter,
             Handler::CursorLeave,
@@ -321,6 +376,7 @@ impl SceneInstance {
         ]
         .into_iter()
         .any(|handler| scripts.runtime.any_handles(handler));
+        scripts.handles_cursor_move = scripts.runtime.any_handles(Handler::CursorMove);
         scripts.hears_media = [Handler::MediaStatus, Handler::MediaPlayback, Handler::MediaProperties]
             .into_iter()
             .any(|handler| scripts.runtime.any_handles(handler));
@@ -328,10 +384,16 @@ impl SceneInstance {
     }
 
     /// What scripts see of the frame being drawn.
-    fn script_environment(&self, input: &FrameInput, seconds: f32, engine: Option<&Engine>) -> Environment {
+    fn script_environment(
+        &self,
+        input: &FrameInput,
+        seconds: f32,
+        engine: Option<&Engine>,
+        wants_audio: bool,
+    ) -> Environment {
         let screen = [f64::from(self.viewport.width), f64::from(self.viewport.height)];
         let mut spectrum = [[0.0; 64]; 2];
-        if let Some(engine) = engine {
+        if wants_audio && let Some(engine) = engine {
             let mut bands = Vec::with_capacity(64);
             for (side, right) in spectrum.iter_mut().zip([false, true]) {
                 engine.listener.spectrum().bands(64, right, &mut bands);
@@ -353,8 +415,8 @@ impl SceneInstance {
         }
     }
 
-    /// Runs the scripts for a frame: timers, the cursor's events, then every
-    /// `update`, each result written to the value its script drives.
+    /// Runs the scripts for a frame inside a single QuickJS context entry: timers,
+    /// media updates, cursor events, animation events, then every precomputed `update`.
     ///
     /// `passed` are the events keyframe animations passed this frame: each goes to
     /// every script of the animation's layer, the one on its own value first. A block's
@@ -367,110 +429,119 @@ impl SceneInstance {
         passed: &[(usize, String, f32)],
     ) {
         let Some(mut scripts) = self.scripts.take() else { return };
-        let environment = self.script_environment(input, seconds, Some(engine));
+        let wants_audio = scripts.wants_audio();
+        let environment = self.script_environment(input, seconds, Some(engine), wants_audio);
         let (was_at, was_down) = scripts.pointer;
         let moved = was_at != input.pointer;
         let under = if scripts.watches_layers && (moved || was_down != input.pointer_down) {
             let point = [environment.cursor_scene[0] as f32, environment.cursor_scene[1] as f32];
-            let watched: Vec<usize> = scripts.attached.iter().filter_map(|a| self.layer_of(a.slot)).collect();
-            self.layer_at(point, |index| watched.contains(&index))
+            let watched = &scripts.watched_layers;
+            self.layer_at(point, |index| watched.binary_search(&index).is_ok())
         } else {
             scripts.over
         };
         let (playing, heard) = engine.media.now();
         let news = (scripts.hears_media && heard != scripts.media_told).then(|| playing.clone());
         {
-            let Scripts { runtime, attached, storage, over, pressed, media_told, .. } = &mut *scripts;
+            let Scripts { runtime, attached, updaters, storage, over, pressed, media_told, .. } =
+                &mut *scripts;
             let mut host = SceneHost { scene: self, storage, files: None, environment };
-            runtime.begin_frame(&mut host);
+            runtime.in_frame(|session| {
+                session.begin_frame(&mut host);
 
-            // The media player moved on: its state, then its track.
-            if let Some(playing) = news {
-                if *media_told == 0 {
-                    runtime.media(MediaEvent::Status { enabled: true }, &mut host);
+                // The media player moved on: its state, then its track.
+                if let Some(playing) = news {
+                    if *media_told == 0 {
+                        session.media(MediaEvent::Status { enabled: true }, &mut host);
+                    }
+                    *media_told = heard;
+                    let state = match playing.playback {
+                        Playback::Stopped => 0,
+                        Playback::Playing => 1,
+                        Playback::Paused => 2,
+                    };
+                    session.media(MediaEvent::Playback { state }, &mut host);
+                    session.media(
+                        MediaEvent::Properties {
+                            title: &playing.title,
+                            artist: &playing.artist,
+                            sub_title: "",
+                            album_title: &playing.album,
+                            album_artist: &playing.artist,
+                            genres: "",
+                            content_type: "audio",
+                        },
+                        &mut host,
+                    );
                 }
-                *media_told = heard;
-                let state = match playing.playback {
-                    Playback::Stopped => 0,
-                    Playback::Playing => 1,
-                    Playback::Paused => 2,
-                };
-                runtime.media(MediaEvent::Playback { state }, &mut host);
-                runtime.media(
-                    MediaEvent::Properties {
-                        title: &playing.title,
-                        artist: &playing.artist,
-                        sub_title: "",
-                        album_title: &playing.album,
-                        album_artist: &playing.artist,
-                        genres: "",
-                        content_type: "audio",
-                    },
-                    &mut host,
-                );
-            }
 
-            let target = |layer: usize| Some(LayerId(layer as u32));
-            if moved {
-                runtime.cursor(CursorEvent::Move, None, &mut host);
-            }
-            if under != *over {
-                if let Some(left) = *over {
-                    runtime.cursor(CursorEvent::Leave, target(left), &mut host);
+                let target = |layer: usize| Some(LayerId(layer as u32));
+                if moved {
+                    session.cursor(CursorEvent::Move, None, &mut host);
                 }
-                if let Some(entered) = under {
-                    runtime.cursor(CursorEvent::Enter, target(entered), &mut host);
+                if under != *over {
+                    if let Some(left) = *over {
+                        session.cursor(CursorEvent::Leave, target(left), &mut host);
+                    }
+                    if let Some(entered) = under {
+                        session.cursor(CursorEvent::Enter, target(entered), &mut host);
+                    }
+                    *over = under;
                 }
-                *over = under;
-            }
-            if input.pointer_down && !was_down {
-                *pressed = under;
-                if let Some(layer) = under {
-                    runtime.cursor(CursorEvent::Down, target(layer), &mut host);
-                }
-            }
-            if !input.pointer_down && was_down {
-                if let Some(layer) = under {
-                    runtime.cursor(CursorEvent::Up, target(layer), &mut host);
-                    if *pressed == under {
-                        runtime.cursor(CursorEvent::Click, target(layer), &mut host);
+                if input.pointer_down && !was_down {
+                    *pressed = under;
+                    if let Some(layer) = under {
+                        session.cursor(CursorEvent::Down, target(layer), &mut host);
                     }
                 }
-                *pressed = None;
-            }
+                if !input.pointer_down && was_down {
+                    if let Some(layer) = under {
+                        session.cursor(CursorEvent::Up, target(layer), &mut host);
+                        if *pressed == under {
+                            session.cursor(CursorEvent::Click, target(layer), &mut host);
+                        }
+                    }
+                    *pressed = None;
+                }
 
-            for (animation, name, frame) in passed {
-                let Some((slot, layer)) = host
-                    .scene
-                    .bindings
-                    .animations
-                    .get(*animation)
-                    .map(|playing| (playing.slot, playing.layer))
-                else {
-                    continue;
-                };
-                let own = attached.iter().filter(|attached| attached.slot == slot);
-                let others =
-                    attached.iter().filter(|attached| attached.slot != slot && attached.layer == layer);
-                for attached in own.chain(others) {
-                    let value = host.scene.read_slot(attached.slot);
-                    if let Some(new) =
-                        runtime.animation_event(attached.id, name, f64::from(*frame), value, &mut host)
-                    {
-                        host.scene.write_slot(attached.slot, &new);
+                for (animation, name, frame) in passed {
+                    let Some((slot, layer)) = host
+                        .scene
+                        .bindings
+                        .animations
+                        .get(*animation)
+                        .map(|playing| (playing.slot, playing.layer))
+                    else {
+                        continue;
+                    };
+                    let own = attached.iter().filter(|attached| attached.slot == slot);
+                    let others =
+                        attached.iter().filter(|attached| attached.slot != slot && attached.layer == layer);
+                    for attached in own.chain(others) {
+                        let value = host.scene.read_slot(attached.slot);
+                        if let Some(new) =
+                            session.animation_event(attached.id, name, f64::from(*frame), value, &mut host)
+                        {
+                            host.scene.write_slot(attached.slot, &new);
+                        }
                     }
                 }
-            }
 
-            for attached in attached.iter() {
-                if !runtime.has_update(attached.id) {
-                    continue;
+                for &(id, slot) in updaters.iter() {
+                    if !session.has_update(id) {
+                        continue;
+                    }
+                    let value = host.scene.read_slot(slot);
+                    if let Some(new) = session.update(id, value, &mut host) {
+                        host.scene.write_slot(slot, &new);
+                    }
                 }
-                let value = host.scene.read_slot(attached.slot);
-                if let Some(new) = runtime.update(attached.id, value, &mut host) {
-                    host.scene.write_slot(attached.slot, &new);
-                }
-            }
+            });
+        }
+        scripts.gc_frames += 1;
+        if scripts.gc_frames >= GC_INTERVAL_FRAMES {
+            scripts.gc_frames = 0;
+            scripts.runtime.run_gc();
         }
         scripts.pointer = (input.pointer, input.pointer_down);
         self.scripts = Some(scripts);
@@ -479,7 +550,8 @@ impl SceneInstance {
     /// Tells the scripts that a user property changed.
     pub(crate) fn scripts_hear_property(&mut self, name: &str, value: &Value) {
         let Some(mut scripts) = self.scripts.take() else { return };
-        let environment = self.script_environment(&FrameInput::default(), 0.0, None);
+        let input = FrameInput { time: self.last_time, pointer: self.last_pointer, ..FrameInput::default() };
+        let environment = self.script_environment(&input, 0.0, None, false);
         {
             let Scripts { runtime, storage, .. } = &mut *scripts;
             let mut host = SceneHost { scene: self, storage, files: None, environment };
@@ -618,11 +690,11 @@ impl SceneHost<'_> {
 
 impl Host for SceneHost<'_> {
     fn layer_named(&self, name: &str) -> Option<LayerId> {
-        self.scene.layers.iter().position(|layer| layer.name == name).map(|index| LayerId(index as u32))
+        self.scene.layers_by_name.get(name).map(|&index| LayerId(index as u32))
     }
 
     fn layer_with_id(&self, id: i64) -> Option<LayerId> {
-        self.scene.layers.iter().position(|layer| layer.id == id).map(|index| LayerId(index as u32))
+        self.scene.layers_by_id.get(&id).map(|&index| LayerId(index as u32))
     }
 
     fn layers(&self) -> Vec<LayerId> {
@@ -669,20 +741,22 @@ impl Host for SceneHost<'_> {
             self.scene.write_slot(slot, &value);
             return;
         }
-        let Some(floats) =
-            value.floats().map(|floats| floats.iter().map(|n| *n as f32).collect::<Vec<f32>>())
-        else {
-            return;
-        };
-        if floats.iter().any(|number| !number.is_finite()) {
+        let Some(raw) = value.floats() else { return };
+        if raw.iter().any(|number| !number.is_finite()) {
             return;
         }
+        let mut stack = [0.0f32; 4];
+        let count = raw.len().min(4);
+        for (dst, src) in stack[..count].iter_mut().zip(raw.iter()) {
+            *dst = *src as f32;
+        }
+        let floats = &stack[..count];
         let found = &mut self.scene.layers[index];
         match (field, &mut found.kind) {
             (Field::ParallaxDepth, _) if floats.len() >= 2 => found.parallax_depth = [floats[0], floats[1]],
             (Field::EffectConstant(effect, name), LayerKind::Image(image)) => {
                 if let Some(effect) = image.effects.get_mut(effect) {
-                    effect.set_constant(name, &floats, &mut self.scene.bindings.values);
+                    effect.set_constant(name, floats, &mut self.scene.bindings.values);
                 }
             }
             (Field::Named("brightness"), LayerKind::Image(image)) => image.brightness = floats[0],
@@ -755,9 +829,9 @@ impl Host for SceneHost<'_> {
             }
             "getBoneCount" => Some(datum(&[match &self.layer(layer)?.kind {
                 LayerKind::Image(image) => {
-                    image.puppet.as_ref().map_or(0, |puppet| puppet.shared.puppet.bones.len())
+                    image.puppet.as_ref().map_or(0, |puppet| puppet.shared.puppet.bone_count())
                 }
-                LayerKind::Model(model) => model.shared.model.bones.len(),
+                LayerKind::Model(model) => model.shared.model.bone_count(),
                 _ => 0,
             } as f32])),
             "getAnimationLayerCount" => {

@@ -24,6 +24,11 @@ pub struct PostPass {
     program: Program,
     /// The shader's parameters and their current values.
     pub params: Vec<(String, f32)>,
+    /// Indices into `program.uniforms` matching each entry in [`params`](Self::params).
+    param_uniforms: Vec<usize>,
+    frame_uniform: Option<usize>,
+    resolution_uniform: Option<usize>,
+    time_uniform: Option<usize>,
     /// Whether the pass runs.
     pub enabled: bool,
 }
@@ -32,13 +37,37 @@ impl PostPass {
     /// Compiles `fragment`, a GLSL 330 fragment shader with the interface above.
     pub fn compile(gl: &Gl, fragment: &str) -> Result<Self, LoadError> {
         let program = Program::link(gl, VERTEX, fragment).map_err(|e| LoadError(e.to_string()))?;
-        let params = program
-            .uniforms
-            .iter()
-            .filter(|uniform| uniform.kind == glow::FLOAT && uniform.count == 1 && uniform.name != "u_Time")
-            .map(|uniform| (uniform.name.clone(), 0.0))
-            .collect();
-        Ok(Self { program, params, enabled: true })
+        let mut frame_uniform = None;
+        let mut resolution_uniform = None;
+        let mut time_uniform = None;
+        let mut params = Vec::new();
+        let mut param_uniforms = Vec::new();
+        for (index, uniform) in program.uniforms.iter().enumerate() {
+            match uniform.name.as_str() {
+                "u_Frame" => frame_uniform = Some(index),
+                "u_Resolution" => resolution_uniform = Some(index),
+                "u_Time" => time_uniform = Some(index),
+                _ if uniform.kind == glow::FLOAT && uniform.count == 1 => {
+                    params.push((uniform.name.clone(), 0.0));
+                    param_uniforms.push(index);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            program,
+            params,
+            param_uniforms,
+            frame_uniform,
+            resolution_uniform,
+            time_uniform,
+            enabled: true,
+        })
+    }
+
+    /// Whether this shader declares `u_Time` (animates over time).
+    pub fn uses_time(&self) -> bool {
+        self.time_uniform.is_some()
     }
 
     /// Sets a parameter; false when the shader has none of that name.
@@ -64,36 +93,44 @@ impl Engine {
         size: (u32, u32),
         time: f32,
     ) {
-        let passes: Vec<&PostPass> = chain.iter().copied().filter(|pass| pass.enabled).collect();
-        if passes.is_empty() {
+        let enabled = chain.iter().filter(|pass| pass.enabled).count();
+        if enabled == 0 {
             frame.blit(to, size);
             return;
         }
-        // Passes but the last draw into borrowed buffers of the frame's size.
-        let mut held: Vec<Target> = Vec::new();
-        for (index, pass) in passes.iter().enumerate() {
-            let last = index + 1 == passes.len();
-            if last {
+        let (width, height) = (frame.width(), frame.height());
+        // At most two intermediate buffers ping-pong across any chain length.
+        let mut ping: [Option<Target>; 2] = [None, None];
+        let mut prev_slot: Option<usize> = None;
+        for (drawn, &pass) in chain.iter().filter(|pass| pass.enabled).enumerate() {
+            let last = drawn + 1 == enabled;
+            let write_slot = if last {
                 self.gl.bind_framebuffer(to, size);
+                None
             } else {
-                match self.pool.take(frame.width(), frame.height(), TextureFormat::Rgba8) {
-                    Ok(target) => {
-                        target.bind();
-                        held.push(target);
-                    }
-                    Err(error) => {
-                        log::warn!("output shader: {error}");
-                        break;
+                let slot = match prev_slot {
+                    Some(0) => 1,
+                    _ => 0,
+                };
+                if ping[slot].is_none() {
+                    match self.pool.take(width, height, TextureFormat::Rgba8) {
+                        Ok(target) => ping[slot] = Some(target),
+                        Err(error) => {
+                            log::warn!("output shader: {error}");
+                            break;
+                        }
                     }
                 }
-            }
-            // The newest buffer is the one being drawn into; the input is the one before it.
-            let input = if last { held.last() } else { held.len().checked_sub(2).and_then(|i| held.get(i)) }
-                .map_or(&frame.texture, |t| &t.texture);
+                ping[slot].as_ref().expect("allocated above").bind();
+                Some(slot)
+            };
+            let input =
+                prev_slot.and_then(|slot| ping[slot].as_ref()).map_or(&frame.texture, |t| &t.texture).raw();
             self.gl.set_blend(Blend::None);
-            self.run(pass, input.raw(), (frame.width(), frame.height()), time);
+            self.run(pass, input, (width, height), time);
+            prev_slot = write_slot;
         }
-        for target in held {
+        for target in ping.into_iter().flatten() {
             self.pool.give(target);
         }
     }
@@ -118,17 +155,17 @@ impl Engine {
     fn run(&mut self, pass: &PostPass, input: glow::Texture, resolution: (u32, u32), time: f32) {
         pass.program.bind();
         self.gl.bind_texture(0, input);
-        for uniform in &pass.program.uniforms {
-            match uniform.name.as_str() {
-                "u_Frame" => pass.program.set_sampler(uniform, 0),
-                "u_Resolution" => pass.program.set(uniform, &[resolution.0 as f32, resolution.1 as f32]),
-                "u_Time" => pass.program.set(uniform, &[time]),
-                name => {
-                    if let Some((_, value)) = pass.params.iter().find(|(param, _)| param == name) {
-                        pass.program.set(uniform, &[*value]);
-                    }
-                }
-            }
+        if let Some(index) = pass.frame_uniform {
+            pass.program.set_sampler(&pass.program.uniforms[index], 0);
+        }
+        if let Some(index) = pass.resolution_uniform {
+            pass.program.set(&pass.program.uniforms[index], &[resolution.0 as f32, resolution.1 as f32]);
+        }
+        if let Some(index) = pass.time_uniform {
+            pass.program.set(&pass.program.uniforms[index], &[time]);
+        }
+        for (&index, &(_, value)) in pass.param_uniforms.iter().zip(&pass.params) {
+            pass.program.set(&pass.program.uniforms[index], &[value]);
         }
         self.fullscreen.draw();
     }

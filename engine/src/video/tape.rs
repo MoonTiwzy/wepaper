@@ -17,9 +17,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// How long a tape plays before the player has to seek back, at the least.
-const HOURS: f64 = 12.0;
+const HOURS: f64 = 2.0;
 /// The most copies on a tape: each costs the player about a kilobyte.
-const MOST: u32 = 2048;
+const MOST: u32 = 512;
 /// More boxes than this in a file and it is not read further.
 const BOXES: u32 = 100_000;
 /// The least a copy is cut short by, in seconds: far above what adding thousands of
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn a_tape_plays_for_hours_and_stays_exact() {
         let span = |length: f64, scale: u32| Span { start: 0.0, length, scale };
-        assert_eq!(repeats(span(3600.0, 90000)), 12);
+        assert_eq!(repeats(span(3600.0, 90000)), 2);
         assert_eq!(repeats(span(7.37, 15360)), MOST);
         // A file that counts finely cannot have as many exact cuts.
         assert_eq!(repeats(span(7.37, 600_000)), 416);

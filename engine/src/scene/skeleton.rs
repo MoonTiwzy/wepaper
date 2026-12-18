@@ -6,7 +6,7 @@
 //! and scripts write to.
 
 use crate::glsl::Combos;
-use crate::read::puppet::{LayerSpec, PlayingLayer, Puppet};
+use crate::read::puppet::{LayerSpec, PlayingLayer, PoseScratch, Puppet};
 
 use super::bindings::{Bindings, PuppetField, Slot};
 
@@ -49,6 +49,7 @@ pub(crate) struct Skeleton {
     /// The slot that holds `g_BonesAlpha`, when the puppet fades bones.
     alpha: Option<usize>,
     playing: Vec<PlayingLayer>,
+    scratch: PoseScratch,
 }
 
 impl Skeleton {
@@ -57,8 +58,8 @@ impl Skeleton {
         let mut rest = Vec::new();
         puppet.pose(&[], &mut rest);
         let bones = bindings.value(rest);
-        let alpha = puppet.fades_bones().then(|| bindings.value(vec![1.0; puppet.bones.len()]));
-        Self { layers: Vec::new(), bones, alpha, playing: Vec::new() }
+        let alpha = puppet.fades_bones().then(|| bindings.value(vec![1.0; puppet.bone_count()]));
+        Self { layers: Vec::new(), bones, alpha, playing: Vec::new(), scratch: PoseScratch::default() }
     }
 
     /// Gives the skeleton the animation layers `specs`. `index` is the layer's place in
@@ -90,7 +91,7 @@ impl Skeleton {
         let mut slots = Vec::new();
         if puppet.is_skinned() {
             combos.insert("SKINNING".to_owned(), 1);
-            combos.insert("BONECOUNT".to_owned(), puppet.bones.len() as i32);
+            combos.insert("BONECOUNT".to_owned(), puppet.bone_count() as i32);
             slots.push(("g_Bones", self.bones));
             // The shader asks whether this one is defined at all: only when it is needed.
             if let Some(alpha) = self.alpha {
@@ -109,14 +110,40 @@ impl Skeleton {
             .or_else(|| key.parse::<usize>().ok().filter(|index| *index < self.layers.len()))
     }
 
+    /// Whether any visible animation layer is actively advancing frames.
+    pub(crate) fn is_animating(&self, puppet: &Puppet) -> bool {
+        if !puppet.is_skinned() {
+            return false;
+        }
+        self.layers.iter().any(|layer| {
+            layer.visible
+                && layer.running
+                && layer.rate != 0.0
+                && layer.blend != 0.0
+                && puppet.animation(layer.spec.animation).is_some_and(|a| a.frames > 1)
+        })
+    }
+
     /// Where the puppet's attachment points are this frame, in the space of its mesh.
     pub(crate) fn attachment_places(&self, puppet: &Puppet, out: &mut Vec<crate::math::Mat4>) {
         puppet.attachment_places(&self.playing, out);
     }
 
-    /// Plays the animation layers on by `seconds` and writes this frame's bones.
-    pub(crate) fn update(&mut self, puppet: &Puppet, seconds: f32, values: &mut [Vec<f32>]) {
+    /// Plays the animation layers on by `seconds`, writing this frame's bones and
+    /// optionally computing attachment transforms in the same pose pass (zero allocs).
+    pub(crate) fn update_with_attachments(
+        &mut self,
+        puppet: &Puppet,
+        seconds: f32,
+        values: &mut [Vec<f32>],
+        mut attachments: Option<&mut Vec<crate::math::Mat4>>,
+    ) {
         if !puppet.is_skinned() {
+            if let Some(places) = attachments
+                && !puppet.attachments.is_empty()
+            {
+                puppet.attachment_places(&[], places);
+            }
             return;
         }
         self.playing.clear();
@@ -132,11 +159,18 @@ impl Skeleton {
             }
         }
         if let Some(bones) = values.get_mut(self.bones) {
-            puppet.pose(&self.playing, bones);
+            puppet.pose_into(&self.playing, &mut self.scratch, bones, attachments.take());
+        } else if let Some(places) = attachments {
+            puppet.attachment_places(&self.playing, places);
         }
         if let Some(alpha) = self.alpha.and_then(|slot| values.get_mut(slot)) {
             puppet.bone_alpha(&self.playing, alpha);
         }
+    }
+
+    /// Plays the animation layers on by `seconds` and writes this frame's bones.
+    pub(crate) fn update(&mut self, puppet: &Puppet, seconds: f32, values: &mut [Vec<f32>]) {
+        self.update_with_attachments(puppet, seconds, values, None);
     }
 }
 
@@ -171,8 +205,13 @@ mod tests {
         assert_eq!(jump.clock, 1.0, "paused, it stays");
         jump.seek(12.0, 24.0);
         assert_eq!(jump.clock, 0.5, "frame 12 at 24 a second is half a second in");
-        let skeleton =
-            Skeleton { layers: vec![layer("Idle"), jump], bones: 0, alpha: None, playing: Vec::new() };
+        let skeleton = Skeleton {
+            layers: vec![layer("Idle"), jump],
+            bones: 0,
+            alpha: None,
+            playing: Vec::new(),
+            scratch: PoseScratch::default(),
+        };
         assert_eq!(skeleton.find_layer("Jump"), Some(1));
         assert_eq!(skeleton.find_layer("1"), Some(1), "or by its place");
         assert_eq!(skeleton.find_layer("Run"), None);

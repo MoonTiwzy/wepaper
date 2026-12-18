@@ -1,5 +1,6 @@
 //! One playing video.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
@@ -74,7 +75,8 @@ pub struct VideoOptions {
     pub audio: bool,
     /// Volume, 0 to 100.
     pub volume: f32,
-    /// Decoder threads; each holds frames, so fewer means less memory.
+    /// Decoder threads (`0` = automatic: 2 for software rendering, 3 for GPU rendering);
+    /// each thread holds frames, so fewer means less memory.
     pub decode_threads: u32,
 }
 
@@ -84,27 +86,171 @@ impl Default for VideoOptions {
     }
 }
 
+/// A 64-byte-aligned CPU pixel buffer in `bgr0` byte order (`[B, G, R, X]`).
+///
+/// On little-endian architectures this matches Wayland `WL_SHM_FORMAT_XRGB8888` directly
+/// without any channel swizzling. Both the base pointer and row stride are multiples of
+/// 64 bytes so libmpv's zimg/swscale SIMD paths render in place without an internal copy.
+pub struct CpuFrame {
+    ptr: *mut u8,
+    layout: Layout,
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+impl CpuFrame {
+    /// Required alignment for pointer and row stride in bytes.
+    pub const ALIGN: usize = 64;
+
+    /// Computes the 64-byte-aligned row stride in bytes for `width` 4-byte pixels.
+    pub fn aligned_stride(width: u32) -> Option<usize> {
+        let raw = usize::try_from(width).ok()?.checked_mul(4)?;
+        raw.checked_add(Self::ALIGN - 1).map(|n| n & !(Self::ALIGN - 1))
+    }
+
+    /// Allocates a zeroed 64-byte-aligned frame for `width`x`height` pixels.
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride = Self::aligned_stride(width)?;
+        let size = stride.checked_mul(usize::try_from(height).ok()?)?;
+        let layout = Layout::from_size_align(size, Self::ALIGN).ok()?;
+        // SAFETY: `layout` has non-zero size and power-of-two alignment 64.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr, layout, width, height, stride })
+    }
+
+    /// Frame width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Frame dimensions `(width, height)`.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Row stride in bytes (always a multiple of 64).
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Total allocated buffer size in bytes (`stride * height`).
+    pub fn byte_len(&self) -> usize {
+        self.layout.size()
+    }
+
+    /// Pixel rows in `bgr0` format, `stride` bytes apart.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` was allocated for `self.layout.size()` bytes and initialized.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for CpuFrame {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` in `CpuFrame::new`.
+        unsafe { dealloc(self.ptr, self.layout) };
+    }
+}
+
+/// Whether `gl` runs on a software rasterizer (`llvmpipe`, `softpipe`, `swrast`).
+pub(crate) fn is_software_gl(gl: &Gl) -> bool {
+    gl.caps().software
+}
+
+/// Lazily uploaded GL texture mirroring a software-rendered [`CpuFrame`] for scene shaders.
+struct SwGlMirror {
+    texture: Texture,
+    serial: u64,
+}
+
+enum Backend {
+    Gl {
+        gl: Gl,
+        target: Option<Target>,
+    },
+    Sw {
+        frame: Option<CpuFrame>,
+        /// Optional GL handle when this stream feeds a software-GL scene (`llvmpipe`).
+        /// Pure CPU video wallpapers and devices leave this `None` so no GL texture is ever made.
+        gl: Option<Gl>,
+        gl_mirror: Option<SwGlMirror>,
+    },
+}
+
+fn upload_sw_to_gl(gl: &Gl, mirror: &mut Option<SwGlMirror>, frame: &CpuFrame, serial: u64) {
+    let (w, h) = frame.size();
+    if mirror.as_ref().is_none_or(|m| m.texture.width != w || m.texture.height != h) {
+        *mirror = None;
+        match Texture::empty(gl, TextureFormat::Rgba8, w, h, MemoryClass::Video) {
+            Ok(texture) => {
+                // `bgr0` leaves byte 3 undefined (`mpv/render.h`); forcing alpha swizzle to ONE
+                // guarantees shaders sample `a == 1.0` without touching pixels on the CPU.
+                texture.set_swizzle([glow::RED, glow::GREEN, glow::BLUE, glow::ONE]);
+                *mirror = Some(SwGlMirror { texture, serial: 0 });
+            }
+            Err(error) => {
+                log::warn!("software video texture of {w}x{h}: {error}");
+                return;
+            }
+        }
+    }
+    let Some(m) = mirror.as_mut() else { return };
+    if m.serial == serial {
+        return;
+    }
+    if let Err(error) = m.texture.write_bgra(frame.bytes(), frame.stride()) {
+        log::warn!("software video upload of {w}x{h}: {error}");
+        return;
+    }
+    m.serial = serial;
+}
+
+/// Clamps `(width, height)` to `max_width` while keeping aspect ratio and positive dimensions.
+fn clamp_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if max_width > 0 && width > max_width {
+        let h = ((u64::from(height) * u64::from(max_width)) / u64::from(width)).max(1) as u32;
+        (max_width, h)
+    } else {
+        (width, height)
+    }
+}
+
 /// What libmpv's threads share with the stream.
 struct Signal {
     fresh: AtomicBool,
     waker: Option<Waker>,
 }
 
-/// A playing video and the texture its current frame is in.
+/// A playing video and its current frame (GPU texture or 64-byte-aligned CPU `bgr0` buffer).
 pub struct VideoStream {
     api: &'static Api,
-    gl: Gl,
+    backend: Backend,
     handle: *mut mpv::Handle,
     render: *mut mpv::RenderContext,
     /// Leaked into libmpv's callback for as long as `render` lives.
     signal: *const Signal,
-    target: Option<Target>,
     max_width: u32,
     /// Who holds the stream, and whether each wants it paused.
     holders: Vec<(u64, bool)>,
     paused: bool,
     ended: bool,
-    /// Counts the frames drawn into the texture.
+    /// Counts the frames rendered so far.
     serial: u64,
     /// A file was started part way in: once it plays, loops go back to its beginning.
     restart_at_zero: bool,
@@ -142,9 +288,31 @@ unsafe extern "C" fn on_update(context: *mut c_void) {
 }
 
 impl VideoStream {
-    /// Starts playing `path` in a loop. `waker` is poked from libmpv's threads whenever a new frame is ready.
+    /// Starts playing `path` in a loop on `gl`. When `gl` is a software rasterizer
+    /// (`llvmpipe`), frames are rendered with libmpv's software backend (`zimg`/SIMD)
+    /// and uploaded into a GL texture rather than running mpv's GLSL YUV pipeline on CPU.
     pub fn open(
         gl: &Gl,
+        path: &Path,
+        options: &VideoOptions,
+        waker: Option<Waker>,
+    ) -> Result<Self, VideoError> {
+        if is_software_gl(gl) {
+            Self::open_inner(Some(gl), true, path, options, waker)
+        } else {
+            Self::open_inner(Some(gl), false, path, options, waker)
+        }
+    }
+
+    /// Starts playing `path` in a loop with `MPV_RENDER_API_TYPE_SW` directly into
+    /// CPU memory (`bgr0` / `WL_SHM_FORMAT_XRGB8888`), creating no OpenGL or EGL context.
+    pub fn open_sw(path: &Path, options: &VideoOptions, waker: Option<Waker>) -> Result<Self, VideoError> {
+        Self::open_inner(None, true, path, options, waker)
+    }
+
+    fn open_inner(
+        gl: Option<&Gl>,
+        software: bool,
         path: &Path,
         options: &VideoOptions,
         waker: Option<Waker>,
@@ -163,15 +331,26 @@ impl VideoStream {
             let fail = |code: c_int, what: &str| {
                 VideoError(format!("{what}: {}", CStr::from_ptr((api.error_string)(code)).to_string_lossy()))
             };
-            let threads = options.decode_threads.clamp(1, 16).to_string();
+            let decode_threads = if options.decode_threads == 0 {
+                if software { 2 } else { 3 }
+            } else {
+                options.decode_threads.clamp(1, 16)
+            };
+            let threads = decode_threads.to_string();
+            let zimg_threads = decode_threads.clamp(1, 4).to_string();
+            let audio_on = options.audio && options.volume > 0.0;
             let volume = format!("{:.0}", options.volume.clamp(0.0, 100.0));
-            let settings: &[(&str, &str)] = &[
+            let hwdec = if !software && options.hardware_decode { "auto-safe" } else { "no" };
+            let interop = if !software && options.hardware_decode { "auto" } else { "no" };
+            let demuxer_bytes = if software { "2MiB" } else { "4MiB" };
+
+            let common: &[(&str, &str)] = &[
                 ("vo", "libmpv"),
-                ("hwdec", if options.hardware_decode { "auto-safe" } else { "no" }),
+                ("hwdec", hwdec),
                 // Without this the renderer sets up every GPU decoder's interop at start
                 // (a CUDA context on NVIDIA: a hundred megabytes of video memory) in case
                 // it is ever wanted.
-                ("gpu-hwdec-interop", if options.hardware_decode { "auto" } else { "no" }),
+                ("gpu-hwdec-interop", interop),
                 ("loop-file", "inf"),
                 ("terminal", "no"),
                 ("msg-level", "all=no"),
@@ -180,28 +359,15 @@ impl VideoStream {
                 ("osc", "no"),
                 ("osd-level", "0"),
                 ("sid", "no"),
-                ("aid", if options.audio { "auto" } else { "no" }),
+                ("aid", if audio_on { "auto" } else { "no" }),
                 ("volume", &volume),
                 ("audio-client-name", "wepaper"),
-                // The plainest renderer: planes in, one pass, no intermediate buffers,
-                // nothing mapped or cached on the GPU beyond the frame itself.
-                ("gpu-dumb-mode", "yes"),
-                ("dither", "no"),
-                ("deband", "no"),
-                ("scale", "bilinear"),
-                ("dscale", "bilinear"),
-                ("cscale", "bilinear"),
-                ("fbo-format", "rgba8"),
-                ("opengl-pbo", "no"),
                 ("vd-lavc-dr", "no"),
-                ("gpu-shader-cache", "no"),
-                ("icc-profile-auto", "no"),
-                ("hdr-compute-peak", "no"),
                 ("video-sync", "audio"),
                 ("audio-buffer", "0.1"),
                 // A wallpaper loops a local file: reading ahead only costs memory.
                 ("cache", "no"),
-                ("demuxer-max-bytes", "4MiB"),
+                ("demuxer-max-bytes", demuxer_bytes),
                 ("demuxer-max-back-bytes", "0"),
                 ("demuxer-readahead-secs", "0"),
                 ("vd-lavc-threads", &threads),
@@ -219,7 +385,41 @@ impl VideoStream {
                 ("config", "no"),
                 ("ytdl", "no"),
             ];
-            for (name, value) in settings {
+            let gl_settings: &[(&str, &str)] = &[
+                // The plainest renderer: planes in, one pass, no intermediate buffers,
+                // nothing mapped or cached on the GPU beyond the frame itself.
+                ("gpu-dumb-mode", "yes"),
+                ("dither", "no"),
+                ("deband", "no"),
+                ("scale", "bilinear"),
+                ("dscale", "bilinear"),
+                ("cscale", "bilinear"),
+                ("fbo-format", "rgba8"),
+                ("opengl-pbo", "no"),
+                ("gpu-shader-cache", "no"),
+                ("icc-profile-auto", "no"),
+                ("hdr-compute-peak", "no"),
+            ];
+            let sw_settings: &[(&str, &str)] = &[
+                // Prefer zimg's SIMD YUV->BGR0 & bilinear scaler with dithering off: random
+                // dithering burns CPU and defeats dirty-rect/identical-frame skipping.
+                ("sws-allow-zimg", "yes"),
+                ("zimg-scaler", "bilinear"),
+                ("zimg-scaler-chroma", "bilinear"),
+                ("zimg-dither", "no"),
+                ("zimg-fast", "yes"),
+                ("zimg-threads", &zimg_threads),
+                ("sws-scaler", "bilinear"),
+                ("sws-fast", "yes"),
+                // We compute aspect-matched frame sizes ourselves; avoid 1px letterbox bars
+                // and checkerboard background tiles.
+                ("keepaspect", "no"),
+                ("background", "color"),
+                ("background-color", "#FF000000"),
+                ("video-timing-offset", "0"),
+            ];
+            let extra = if software { sw_settings } else { gl_settings };
+            for (name, value) in common.iter().chain(extra) {
                 let (name_c, value_c) = (text(name)?, text(value)?);
                 // An option this libmpv does not know is not worth failing over.
                 let _ = (api.set_option_string)(handle, name_c.as_ptr(), value_c.as_ptr());
@@ -230,38 +430,68 @@ impl VideoStream {
                 return Err(fail(code, "libmpv did not start"));
             }
 
-            // The `Gl` clone libmpv resolves functions through lives as long as the stream.
-            let gl_box = Box::into_raw(Box::new(gl.clone()));
-            let mut init =
-                mpv::OpenglInitParams { get_proc_address: proc_address, get_proc_address_ctx: gl_box.cast() };
-            let api_type = c"opengl";
-            let mut params = [
-                mpv::RenderParam { kind: mpv::RENDER_PARAM_API_TYPE, data: api_type.as_ptr() as *mut c_void },
-                mpv::RenderParam { kind: mpv::RENDER_PARAM_OPENGL_INIT_PARAMS, data: (&raw mut init).cast() },
-                mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
-            ];
             let mut render = std::ptr::null_mut();
-            let code = (api.render_context_create)(&mut render, handle, params.as_mut_ptr());
-            // libmpv copied what it needs; the context pointer is only read during creation.
-            drop(Box::from_raw(gl_box));
-            gl.invalidate();
-            if code < 0 {
-                mpv::dismiss(api, handle, ());
-                return Err(fail(code, "libmpv could not render with this OpenGL context"));
-            }
+            let backend = if software {
+                let api_type = c"sw";
+                let mut params = [
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_API_TYPE,
+                        data: api_type.as_ptr() as *mut c_void,
+                    },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
+                ];
+                let code = (api.render_context_create)(&mut render, handle, params.as_mut_ptr());
+                if code < 0 {
+                    mpv::dismiss(api, handle, ());
+                    return Err(fail(code, "libmpv could not create a software renderer"));
+                }
+                Backend::Sw { frame: None, gl: gl.cloned(), gl_mirror: None }
+            } else {
+                let gl = gl.ok_or_else(|| {
+                    mpv::dismiss(api, handle, ());
+                    VideoError("OpenGL video rendering requires a GL context".to_owned())
+                })?;
+                // The `Gl` clone libmpv resolves functions through lives for the duration of creation.
+                let gl_box = Box::into_raw(Box::new(gl.clone()));
+                let mut init = mpv::OpenglInitParams {
+                    get_proc_address: proc_address,
+                    get_proc_address_ctx: gl_box.cast(),
+                };
+                let api_type = c"opengl";
+                let mut params = [
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_API_TYPE,
+                        data: api_type.as_ptr() as *mut c_void,
+                    },
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_OPENGL_INIT_PARAMS,
+                        data: (&raw mut init).cast(),
+                    },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
+                ];
+                let code = (api.render_context_create)(&mut render, handle, params.as_mut_ptr());
+                // libmpv copied what it needs; the context pointer is only read during creation.
+                drop(Box::from_raw(gl_box));
+                gl.invalidate();
+                if code < 0 {
+                    mpv::dismiss(api, handle, ());
+                    return Err(fail(code, "libmpv could not render with this OpenGL context"));
+                }
+                Backend::Gl { gl: gl.clone(), target: None }
+            };
+
             let signal = Box::into_raw(Box::new(Signal { fresh: AtomicBool::new(false), waker }));
             (api.render_context_set_update_callback)(render, Some(on_update), signal.cast());
             // The size of a frame is announced, not asked for: see `poll`.
             (api.observe_property)(handle, WIDTH, c"dwidth".as_ptr(), mpv::FORMAT_INT64);
             (api.observe_property)(handle, HEIGHT, c"dheight".as_ptr(), mpv::FORMAT_INT64);
 
-            let stream = Self {
+            let mut stream = Self {
                 api,
-                gl: gl.clone(),
+                backend,
                 handle,
                 render,
                 signal,
-                target: None,
                 max_width: options.max_width,
                 holders: Vec::new(),
                 paused: false,
@@ -272,7 +502,6 @@ impl VideoStream {
                 copy: None,
                 file: None,
             };
-            let mut stream = stream;
             // Not the file but a tape of it: the end of one copy runs into the start
             // of the next without the player seeking.
             let file = CString::new(stream.tape(path))
@@ -336,11 +565,10 @@ impl VideoStream {
         };
     }
 
-    /// Draws the newest frame into the texture if there is one. Returns whether the
-    /// texture changed. Call once a frame, on the render thread.
-    pub fn poll(&mut self) -> bool {
-        // SAFETY: the handle is alive; a zero timeout never blocks. Events are read to
-        // keep libmpv's queue empty and to notice the end of a file that cannot loop.
+    /// Reads all queued libmpv events without blocking so the queue stays empty even
+    /// while the stream is paused.
+    pub fn drain_events(&mut self) {
+        // SAFETY: the handle is alive; a zero timeout never blocks.
         unsafe {
             loop {
                 let event = &*(self.api.wait_event)(self.handle, 0.0);
@@ -378,13 +606,34 @@ impl VideoStream {
                     _ => {}
                 }
             }
-            // SAFETY: the signal lives until the stream is dropped.
-            if !(*self.signal).fresh.swap(false, Ordering::AcqRel) {
-                return false;
-            }
-            if (self.api.render_context_update)(self.render) & mpv::RENDER_UPDATE_FRAME == 0 {
-                return false;
-            }
+        }
+    }
+
+    /// Draws the newest frame into the texture or CPU buffer if there is one. Returns
+    /// whether the frame changed. Call once a frame on the render thread.
+    pub fn poll(&mut self) -> bool {
+        self.poll_or_redraw(false)
+    }
+
+    /// Like [`poll`](Self::poll), and when `force` is `true` also redraws the last frame
+    /// if its buffer was evicted (e.g. after [`trim_paused`](Self::trim_paused)) or resized.
+    pub fn poll_or_redraw(&mut self, force: bool) -> bool {
+        self.drain_events();
+        // SAFETY: the signal lives until the stream is dropped.
+        let fresh = unsafe { (*self.signal).fresh.swap(false, Ordering::AcqRel) };
+        let has_update = if fresh {
+            // SAFETY: `self.render` is alive.
+            unsafe { (self.api.render_context_update)(self.render) & mpv::RENDER_UPDATE_FRAME != 0 }
+        } else {
+            false
+        };
+        let needs_redraw = force
+            && self.serial > 0
+            && self.shown.0.is_some()
+            && self.shown.1.is_some()
+            && self.needs_buffer();
+        if !has_update && !needs_redraw {
+            return false;
         }
         // The player's output thread now waits for this frame to be drawn, for up to
         // a fifth of a second, and its core may be waiting for that thread: asking
@@ -400,50 +649,98 @@ impl VideoStream {
             return false;
         }
         // Frames are stored no larger than they will be shown.
-        let (mut w, mut h) = (width as u32, height as u32);
-        if self.max_width > 0 && w > self.max_width {
-            h = ((u64::from(h) * u64::from(self.max_width)) / u64::from(w)).max(1) as u32;
-            w = self.max_width;
-        }
-        if self.target.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
-            self.target = None;
-            match Target::new(&self.gl, w, h, TextureFormat::Rgba8) {
-                Ok(target) => {
-                    // A video's frames count as video memory, not as an effect buffer.
-                    self.gl.reclassify(MemoryClass::Targets, MemoryClass::Video, target.texture.bytes());
-                    self.target = Some(target);
+        let (w, h) = clamp_dimensions(width as u32, height as u32, self.max_width);
+        match &mut self.backend {
+            Backend::Gl { gl, target } => {
+                if target.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
+                    *target = None;
+                    match Target::new_in_class(gl, w, h, TextureFormat::Rgba8, MemoryClass::Video) {
+                        Ok(made) => *target = Some(made),
+                        Err(error) => {
+                            log::warn!("video frame of {w}x{h}: {error}");
+                            return false;
+                        }
+                    }
                 }
-                Err(error) => {
-                    log::warn!("video frame of {w}x{h}: {error}");
-                    return false;
+                let Some(target) = target.as_ref() else { return false };
+                // libmpv's own "top" is our texture's first row, as with pictures from files.
+                let mut fbo = mpv::OpenglFbo {
+                    fbo: target.framebuffer().0.get() as c_int,
+                    w: w as c_int,
+                    h: h as c_int,
+                    internal_format: 0,
+                };
+                let mut flip: c_int = 0;
+                // Left to itself libmpv sleeps in the call until the frame's display time,
+                // which would hold up everything else this thread draws.
+                let mut block: c_int = 0;
+                let mut params = [
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_OPENGL_FBO, data: (&raw mut fbo).cast() },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                        data: (&raw mut block).cast(),
+                    },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
+                ];
+                // SAFETY: the render context is alive and our GL context is current; the
+                // parameters point at locals that outlive the call.
+                unsafe { (self.api.render_context_render)(self.render, params.as_mut_ptr()) };
+                // libmpv left the context's state as it pleased.
+                gl.invalidate();
+            }
+            Backend::Sw { frame, gl, gl_mirror } => {
+                if frame.as_ref().is_none_or(|f| f.size() != (w, h)) {
+                    *frame = CpuFrame::new(w, h);
+                    if frame.is_none() {
+                        log::warn!("software video frame of {w}x{h}: out of memory");
+                        return false;
+                    }
                 }
+                let Some(buf) = frame.as_mut() else { return false };
+                let mut size: [c_int; 2] = [w as c_int, h as c_int];
+                let format = c"bgr0";
+                let mut stride: usize = buf.stride();
+                let mut block: c_int = 0;
+                let mut params = [
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_SW_SIZE, data: (&raw mut size).cast() },
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_SW_FORMAT,
+                        data: format.as_ptr() as *mut c_void,
+                    },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_SW_STRIDE, data: (&raw mut stride).cast() },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr().cast() },
+                    mpv::RenderParam {
+                        kind: mpv::RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                        data: (&raw mut block).cast(),
+                    },
+                    mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
+                ];
+                // SAFETY: the SW render context is alive, `buf` owns `stride * h` writable
+                // 64-byte-aligned bytes, and all parameter pointers outlive the call.
+                unsafe { (self.api.render_context_render)(self.render, params.as_mut_ptr()) };
+                self.serial += 1;
+                if let Some(gl) = gl.as_ref() {
+                    upload_sw_to_gl(gl, gl_mirror, buf, self.serial);
+                }
+                return true;
             }
         }
-        let Some(target) = &self.target else { return false };
-        // libmpv's own "top" is our texture's first row, as with pictures from files.
-        let mut fbo = mpv::OpenglFbo {
-            fbo: target.framebuffer().0.get() as c_int,
-            w: w as c_int,
-            h: h as c_int,
-            internal_format: 0,
-        };
-        let mut flip: c_int = 0;
-        // Left to itself libmpv sleeps in the call until the frame's display time,
-        // which would hold up everything else this thread draws.
-        let mut block: c_int = 0;
-        let mut params = [
-            mpv::RenderParam { kind: mpv::RENDER_PARAM_OPENGL_FBO, data: (&raw mut fbo).cast() },
-            mpv::RenderParam { kind: mpv::RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
-            mpv::RenderParam { kind: mpv::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&raw mut block).cast() },
-            mpv::RenderParam { kind: mpv::RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
-        ];
-        // SAFETY: the render context is alive and our GL context is current; the
-        // parameters point at locals that outlive the call.
-        unsafe { (self.api.render_context_render)(self.render, params.as_mut_ptr()) };
-        // libmpv left the context's state as it pleased.
-        self.gl.invalidate();
         self.serial += 1;
         true
+    }
+
+    fn needs_buffer(&self) -> bool {
+        let Some((w, h)) = self.target_size() else { return false };
+        match &self.backend {
+            Backend::Gl { target, .. } => target.as_ref().is_none_or(|t| (t.width(), t.height()) != (w, h)),
+            Backend::Sw { frame, .. } => frame.as_ref().is_none_or(|f| f.size() != (w, h)),
+        }
+    }
+
+    /// Whether this stream uses libmpv's software (`MPV_RENDER_API_TYPE_SW`) backend.
+    pub fn is_software(&self) -> bool {
+        matches!(self.backend, Backend::Sw { .. })
     }
 
     /// How many frames have been drawn so far: holders compare it to know a new one came.
@@ -451,19 +748,109 @@ impl VideoStream {
         self.serial
     }
 
-    /// The current frame, once there is one.
-    pub fn texture(&self) -> Option<&Texture> {
-        self.target.as_ref().map(|t| &t.texture)
+    /// Whether a frame is currently held in memory (GPU texture or CPU buffer).
+    pub fn has_frame(&self) -> bool {
+        match &self.backend {
+            Backend::Gl { target, .. } => target.is_some(),
+            Backend::Sw { frame, .. } => frame.is_some(),
+        }
     }
 
-    /// The size frames are stored at; `None` before the first frame.
+    /// The current frame as a GPU texture, once there is one (available in GL mode and
+    /// for software streams attached to a software GL context).
+    pub fn texture(&self) -> Option<&Texture> {
+        match &self.backend {
+            Backend::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
+            Backend::Sw { gl_mirror, .. } => gl_mirror.as_ref().map(|m| &m.texture),
+        }
+    }
+
+    /// Ensures a software stream's current frame is mirrored into a texture on `gl` and
+    /// returns it. Useful when a pure-CPU stream is later sampled by a lazy GL context.
+    pub fn ensure_gl_texture(&mut self, gl: &Gl) -> Option<&Texture> {
+        let serial = self.serial;
+        match &mut self.backend {
+            Backend::Gl { target, .. } => target.as_ref().map(|t| &t.texture),
+            Backend::Sw { frame, gl: stored_gl, gl_mirror } => {
+                if stored_gl.is_none() {
+                    *stored_gl = Some(gl.clone());
+                }
+                if let Some(buf) = frame.as_ref() {
+                    upload_sw_to_gl(gl, gl_mirror, buf, serial);
+                }
+                gl_mirror.as_ref().map(|m| &m.texture)
+            }
+        }
+    }
+
+    /// The current CPU `bgr0` frame, for software-rendered streams.
+    pub fn cpu_frame(&self) -> Option<&CpuFrame> {
+        match &self.backend {
+            Backend::Sw { frame, .. } => frame.as_ref(),
+            Backend::Gl { .. } => None,
+        }
+    }
+
+    /// Bytes currently held in CPU frame memory for this stream.
+    pub fn cpu_bytes(&self) -> u64 {
+        match &self.backend {
+            Backend::Sw { frame: Some(frame), .. } => frame.byte_len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// The size frames are currently stored at; `None` before the first frame or while trimmed.
     pub fn size(&self) -> Option<(u32, u32)> {
-        self.target.as_ref().map(|t| (t.width(), t.height()))
+        match &self.backend {
+            Backend::Gl { target, .. } => target.as_ref().map(|t| (t.width(), t.height())),
+            Backend::Sw { frame, .. } => frame.as_ref().map(CpuFrame::size),
+        }
+    }
+
+    /// The video's announced display dimensions (`dwidth`, `dheight`), before `max_width` capping.
+    pub fn native_size(&self) -> Option<(u32, u32)> {
+        match self.shown {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        }
+    }
+
+    /// The rendered frame dimensions after applying `max_width` to [`native_size`](Self::native_size).
+    pub fn target_size(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.native_size()?;
+        Some(clamp_dimensions(w, h, self.max_width))
+    }
+
+    /// Updates the maximum frame width; takes effect on the next frame or forced redraw.
+    pub fn set_max_width(&mut self, max_width: u32) {
+        self.max_width = max_width;
     }
 
     /// Whether the file stopped and will not play again (it could not be read).
     pub fn ended(&self) -> bool {
         self.ended
+    }
+
+    /// Whether all holders currently want this stream paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Frees this stream's rendered frame buffer when paused (GPU FBO target or CPU `bgr0`
+    /// buffer + GL mirror). Returns `true` if memory was freed. The buffer is recreated
+    /// cleanly on resume or on a forced redraw while paused.
+    pub fn trim_paused(&mut self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        match &mut self.backend {
+            Backend::Gl { target, .. } => target.take().is_some(),
+            Backend::Sw { frame, gl_mirror, .. } => {
+                let freed = frame.take().is_some();
+                let freed_mirror = gl_mirror.take().is_some();
+                freed || freed_mirror
+            }
+        }
     }
 
     /// The width of the video as stored in its file, when libmpv knows it.
@@ -546,9 +933,43 @@ impl Drop for VideoStream {
             mpv::dismiss(self.api, self.handle, self.file.take());
             drop(Box::from_raw(self.signal as *mut Signal));
         }
-        if let Some(target) = &self.target {
-            self.gl.reclassify(MemoryClass::Video, MemoryClass::Targets, target.texture.bytes());
+        match &mut self.backend {
+            Backend::Gl { gl, target } => {
+                *target = None;
+                gl.invalidate();
+            }
+            Backend::Sw { frame, gl_mirror, .. } => {
+                *frame = None;
+                *gl_mirror = None;
+            }
         }
-        self.gl.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_frame_pointer_and_stride_are_64_byte_aligned() {
+        for (w, h) in [(1, 1), (17, 9), (1280, 720), (1920, 1080), (1366, 768)] {
+            let frame = CpuFrame::new(w, h).expect("frame allocated");
+            assert_eq!(frame.size(), (w, h));
+            assert_eq!(frame.stride() % 64, 0, "stride for width {w}");
+            assert!(frame.stride() >= w as usize * 4);
+            assert_eq!(frame.bytes().as_ptr() as usize % 64, 0, "ptr for {w}x{h}");
+            assert_eq!(frame.byte_len(), frame.stride() * h as usize);
+            assert_eq!(frame.bytes().len(), frame.byte_len());
+        }
+        assert!(CpuFrame::new(0, 10).is_none());
+        assert!(CpuFrame::new(10, 0).is_none());
+    }
+
+    #[test]
+    fn dimensions_clamp_without_upscaling() {
+        assert_eq!(clamp_dimensions(3840, 2160, 1920), (1920, 1080));
+        assert_eq!(clamp_dimensions(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(clamp_dimensions(1280, 720, 0), (1280, 720));
+        assert_eq!(clamp_dimensions(1920, 1080, 1280), (1280, 720));
     }
 }

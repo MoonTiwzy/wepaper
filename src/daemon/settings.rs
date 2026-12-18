@@ -6,6 +6,33 @@ use std::path::{Path, PathBuf};
 use wepaper_engine::Fill;
 use wepaper_json::{Map, Value, obj};
 
+/// Which rendering backend the daemon uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Renderer {
+    /// Hardware OpenGL over EGL/Wayland (default).
+    #[default]
+    Gpu,
+    /// Zero-VRAM CPU rendering over `wl_shm` (software video, lazy Mesa `llvmpipe` for scenes).
+    Cpu,
+}
+
+impl Renderer {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gpu" => Some(Self::Gpu),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 /// Which layer-shell layer the wallpaper sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layer {
@@ -53,6 +80,16 @@ pub struct Settings {
     /// How long a wallpaper takes to give way to the next, in seconds: the old one
     /// fades into the new. 0 changes at once.
     pub transition: f32,
+    /// Rendering backend (`gpu` or `cpu`). Takes effect when the daemon starts.
+    pub renderer: Renderer,
+    /// Render resolution multiplier (`0.25` to `1.0`) scaled by `wp_viewporter`.
+    pub render_scale: f32,
+    /// Release swapchain, effect buffers, and idle textures when an output is paused.
+    pub pause_vram: bool,
+    /// Software renderer / video decoder thread cap; `0` picks an automatic limit.
+    pub cpu_threads: u32,
+    /// Compress large decoded color textures to S3TC on hardware GPUs.
+    pub compress_textures: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +106,33 @@ impl Default for Settings {
             video_max_width: 0,
             texture_max_side: 0,
             transition: 0.5,
+            renderer: Renderer::Gpu,
+            render_scale: 1.0,
+            pause_vram: true,
+            cpu_threads: 0,
+            compress_textures: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Software GL (`llvmpipe`) thread count: explicit cap or `clamp(cores / 4, 2, 4)`.
+    pub fn effective_gl_threads(&self) -> u32 {
+        if self.cpu_threads > 0 {
+            return self.cpu_threads.clamp(1, 16);
+        }
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
+        (cores / 4).clamp(2, 4)
+    }
+
+    /// Video decoder / scaler thread count: explicit cap, `2` in CPU mode, `3` in GPU mode.
+    pub fn effective_video_threads(&self, active_renderer: Renderer) -> u32 {
+        if self.cpu_threads > 0 {
+            return self.cpu_threads.clamp(1, 16);
+        }
+        match active_renderer {
+            Renderer::Cpu => 2,
+            Renderer::Gpu => 3,
         }
     }
 }
@@ -97,6 +161,11 @@ pub const KEYS: &[&str] = &[
     "video_max_width",
     "texture_max_side",
     "transition",
+    "renderer",
+    "render_scale",
+    "pause_vram",
+    "cpu_threads",
+    "compress_textures",
 ];
 
 impl Settings {
@@ -114,6 +183,11 @@ impl Settings {
             "video_max_width" => self.video_max_width,
             "texture_max_side" => self.texture_max_side,
             "transition" => self.transition,
+            "renderer" => self.renderer.name(),
+            "render_scale" => self.render_scale,
+            "pause_vram" => self.pause_vram,
+            "cpu_threads" => self.cpu_threads,
+            "compress_textures" => self.compress_textures,
         }
     }
 
@@ -146,6 +220,14 @@ impl Settings {
             "video_max_width" => self.video_max_width = number(0.0, 16384.0)? as u32,
             "texture_max_side" => self.texture_max_side = number(0.0, 16384.0)? as u32,
             "transition" => self.transition = number(0.0, 10.0)? as f32,
+            "renderer" => {
+                self.renderer =
+                    value.as_str().and_then(Renderer::from_name).ok_or("renderer takes gpu or cpu")?
+            }
+            "render_scale" => self.render_scale = number(0.25, 1.0)? as f32,
+            "pause_vram" => self.pause_vram = flag()?,
+            "cpu_threads" => self.cpu_threads = number(0.0, 16.0)? as u32,
+            "compress_textures" => self.compress_textures = flag()?,
             _ => return Err(format!("there is no setting \"{key}\" (settings: {})", KEYS.join(", "))),
         }
         Ok(())
@@ -368,9 +450,28 @@ mod tests {
             (0, 100.0, true, Fill::Cover, Layer::Background)
         );
         assert!(!settings.passthrough && !settings.video_hardware);
+        assert_eq!(settings.renderer, Renderer::Gpu);
+        assert_eq!(settings.render_scale, 1.0);
+        assert!(settings.pause_vram && settings.compress_textures && settings.cpu_threads == 0);
         let tree = settings.to_value();
         let keys: Vec<&str> = tree.members().map(|(k, _)| k).collect();
         assert_eq!(keys, KEYS, "every setting is listed, and the list is every setting");
+    }
+
+    #[test]
+    fn new_optimization_settings_validate() {
+        let mut settings = Settings::default();
+        assert!(settings.set("renderer", &Value::from("cpu")).is_ok() && settings.renderer == Renderer::Cpu);
+        assert!(settings.set("renderer", &Value::from("vulkan")).is_err());
+        assert!(settings.set("render_scale", &Value::from(0.5)).is_ok() && settings.render_scale == 0.5);
+        assert!(settings.set("render_scale", &Value::from(0.1)).is_err());
+        assert!(settings.set("render_scale", &Value::from(1.5)).is_err());
+        assert!(settings.set("pause_vram", &Value::from(false)).is_ok() && !settings.pause_vram);
+        assert!(settings.set("cpu_threads", &Value::from(4)).is_ok() && settings.cpu_threads == 4);
+        assert!(settings.set("cpu_threads", &Value::from(32)).is_err());
+        assert!(
+            settings.set("compress_textures", &Value::from(false)).is_ok() && !settings.compress_textures
+        );
     }
 
     #[test]

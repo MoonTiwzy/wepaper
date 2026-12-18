@@ -11,7 +11,7 @@ use super::error::{ErrorKind, ScriptError};
 use super::event::{CursorEvent, Handler, MediaEvent};
 use super::host::{Datum, Field, Host, LayerId};
 use super::modules::{BUILTIN_CLASSES, Names, PRELUDE, STOCK_CLASSES, Sources};
-use super::session::{Session, describe, media_payload};
+use super::session::{RestoredApi, Session, describe, media_payload};
 
 /// A script attached to a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,7 +29,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { call_budget: Duration::from_millis(50), memory: 256 << 20 }
+        Self { call_budget: Duration::from_millis(50), memory: 64 << 20 }
     }
 }
 
@@ -61,11 +61,136 @@ pub(super) struct Script {
     pub(super) timer_reported: bool,
 }
 
-/// The entry points of the prelude.
-struct Api {
-    object: Persistent<Object<'static>>,
-    /// Kept apart from `object`: it is called for every script every frame.
-    update: Persistent<Function<'static>>,
+/// The entry points of the prelude, cached across frames to avoid repeated JS property lookups.
+pub(super) struct Api {
+    pub(super) object: Persistent<Object<'static>>,
+    pub(super) environment: Persistent<Function<'static>>,
+    pub(super) audio: Persistent<Function<'static>>,
+    pub(super) tick: Persistent<Function<'static>>,
+    pub(super) next_timer: Persistent<Function<'static>>,
+    pub(super) update: Persistent<Function<'static>>,
+    pub(super) event: Persistent<Function<'static>>,
+    pub(super) value: Persistent<Function<'static>>,
+}
+
+/// One batched frame inside the script context: enters the QuickJS context and restores
+/// the prelude's entry points once for the entire frame.
+pub struct FrameSession<'a, 'js> {
+    session: Session<'a, 'js>,
+    env_loaded: bool,
+}
+
+impl FrameSession<'_, '_> {
+    /// Starts a frame: pushes the host environment, feeds audio buffers, ticks due timers,
+    /// fires `resizeScreen` when dimensions changed, and drains pending promise jobs.
+    pub fn begin_frame(&mut self, host: &mut dyn Host) {
+        let environment = host.environment();
+        let _lent = self.session.bridge.lend(host);
+        self.session.take_environment(environment, true);
+        self.session.begin_frame();
+        self.env_loaded = true;
+    }
+
+    /// Passes a media player event to every script that handles it.
+    pub fn media(&mut self, event: MediaEvent<'_>, host: &mut dyn Host) {
+        let handler = event.handler();
+        if !self.session.any_handles(handler) {
+            return;
+        }
+        let _lent = self.session.bridge.lend(host);
+        for index in 0..self.session.scripts.len() {
+            if self.session.handles(index, handler) {
+                match media_payload(&self.session.ctx, &event) {
+                    Ok(payload) => self.session.event(index, handler, payload),
+                    Err(error) => self.session.report(&format!("script runtime: {error}")),
+                }
+            }
+        }
+    }
+
+    /// Passes a cursor event to scripts on `target` (or all matching scripts when `None`).
+    /// Reuses the environment pushed by [`begin_frame`](Self::begin_frame) when already loaded.
+    pub fn cursor(&mut self, event: CursorEvent, target: Option<LayerId>, host: &mut dyn Host) {
+        let handler = event.handler();
+        if !self.session.any_handles(handler) {
+            return;
+        }
+        let environment = (!self.env_loaded).then(|| host.environment());
+        let _lent = self.session.bridge.lend(host);
+        if let Some(environment) = environment {
+            self.session.take_environment(environment, false);
+            self.env_loaded = true;
+        }
+        for index in 0..self.session.scripts.len() {
+            if self.session.handles(index, handler)
+                && target.is_none_or(|layer| self.session.scripts[index].layer == layer)
+            {
+                let nothing = Js::new_undefined(self.session.ctx.clone());
+                self.session.event(index, handler, nothing);
+            }
+        }
+    }
+
+    /// Tells a script that the animation on its value reached keyframe event `name` at `frame`.
+    pub fn animation_event(
+        &mut self,
+        id: ScriptId,
+        name: &str,
+        frame: f64,
+        value: Datum,
+        host: &mut dyn Host,
+    ) -> Option<Datum> {
+        if !self.session.handles(id.0, Handler::AnimationEvent) {
+            return None;
+        }
+        let _lent = self.session.bridge.lend(host);
+        let event = Object::new(self.session.ctx.clone()).and_then(|event| {
+            event.set("name", name)?;
+            event.set("frame", frame)?;
+            Ok(event.into_value())
+        });
+        match event {
+            Ok(event) => self.session.value(id.0, Handler::AnimationEvent, &value, Some(event)),
+            Err(error) => {
+                self.session.report(&format!("script runtime: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Calls a script's `update(value)` within the active frame context.
+    pub fn update(&mut self, id: ScriptId, value: Datum, host: &mut dyn Host) -> Option<Datum> {
+        if !self.session.handles(id.0, Handler::Update) {
+            return None;
+        }
+        let _lent = self.session.bridge.lend(host);
+        self.session.update(id.0, &value)
+    }
+
+    /// Whether a script has an enabled `update` handler.
+    pub fn has_update(&self, id: ScriptId) -> bool {
+        self.session.handles(id.0, Handler::Update)
+    }
+
+    /// Whether a script exports `handler` and is still enabled.
+    pub fn handles(&self, id: ScriptId, handler: Handler) -> bool {
+        self.session.handles(id.0, handler)
+    }
+
+    /// Whether any enabled script exports `handler`.
+    pub fn any_handles(&self, handler: Handler) -> bool {
+        self.session.any_handles(handler)
+    }
+
+    /// Whether any live JS timers (`setTimeout`/`setInterval`) are currently active.
+    pub fn has_timers(&self) -> bool {
+        self.session.bridge.has_timers()
+    }
+
+    /// Time remaining until the earliest live JS timer is due, or `None` when none remain.
+    pub fn next_timer(&self) -> Option<Duration> {
+        self.session.next_timer()
+    }
 }
 
 /// One JavaScript context for a scene. Its scripts are separate modules that see the
@@ -125,6 +250,7 @@ impl Runtime {
     pub fn with_limits(limits: Limits) -> Result<Self, ScriptError> {
         let engine = rquickjs::Runtime::new().map_err(ScriptError::setup)?;
         engine.set_memory_limit(limits.memory);
+        engine.set_gc_threshold((4 << 20).min(limits.memory));
         let bridge = Rc::new(Bridge::default());
         let clock = Rc::clone(&bridge);
         engine.set_interrupt_handler(Some(Box::new(move || clock.out_of_time())));
@@ -208,6 +334,55 @@ impl Runtime {
             returned
         });
         returned.unwrap_or_default()
+    }
+
+    /// Runs an entire frame's script callbacks inside a single QuickJS context entry and
+    /// a single restore of the prelude's entry points. Returns `None` before any script
+    /// is attached.
+    pub fn in_frame<R>(&mut self, f: impl FnOnce(&mut FrameSession<'_, '_>) -> R) -> Option<R> {
+        let api = self.api.as_ref()?;
+        let bridge = Rc::clone(&self.bridge);
+        let (scripts, budget) = (&mut self.scripts, self.limits.call_budget);
+        self.context.with(|ctx| {
+            let restored = RestoredApi::restore(api, &ctx).ok()?;
+            let mut frame = FrameSession {
+                session: Session {
+                    ctx,
+                    api: restored,
+                    scripts,
+                    bridge: &bridge,
+                    budget,
+                    resized: false,
+                    environment: None,
+                },
+                env_loaded: false,
+            };
+            Some(f(&mut frame))
+        })
+    }
+
+    /// Runs QuickJS garbage collection immediately to reclaim unused JS heap memory.
+    pub fn run_gc(&self) {
+        self._engine.run_gc();
+    }
+
+    /// Whether any live JS timer (`setTimeout`/`setInterval`) is currently scheduled.
+    pub fn has_timers(&self) -> bool {
+        self.bridge.has_timers()
+    }
+
+    /// Time remaining until the earliest live JS timer is due, or `None` when none are
+    /// scheduled. Does not enter QuickJS when [`has_timers`](Self::has_timers) is false.
+    pub fn next_timer(&self) -> Option<Duration> {
+        if !self.bridge.has_timers() {
+            return None;
+        }
+        let api = self.api.as_ref()?;
+        self.context.with(|ctx| {
+            let func = api.next_timer.clone().restore(&ctx).ok()?;
+            let ms = func.call::<_, f64>(()).ok()?;
+            (ms >= 0.0 && ms.is_finite()).then(|| Duration::from_secs_f64(ms * 1e-3))
+        })
     }
 
     /// Starts a frame: takes the environment from the host, feeds the audio buffers,
@@ -393,8 +568,23 @@ impl Runtime {
                 ctx.eval::<Function, _>(source)?.call::<_, ()>((private.clone(),))?;
             }
             let object: Object = private.get("api")?;
+            let environment: Function = object.get("environment")?;
+            let audio: Function = object.get("audio")?;
+            let tick: Function = object.get("tick")?;
+            let next_timer: Function = object.get("nextTimer")?;
             let update: Function = object.get("update")?;
-            Ok(Api { object: Persistent::save(&ctx, object), update: Persistent::save(&ctx, update) })
+            let event: Function = object.get("event")?;
+            let value: Function = object.get("value")?;
+            Ok(Api {
+                object: Persistent::save(&ctx, object),
+                environment: Persistent::save(&ctx, environment),
+                audio: Persistent::save(&ctx, audio),
+                tick: Persistent::save(&ctx, tick),
+                next_timer: Persistent::save(&ctx, next_timer),
+                update: Persistent::save(&ctx, update),
+                event: Persistent::save(&ctx, event),
+                value: Persistent::save(&ctx, value),
+            })
         });
         let loaded = loaded
             .map_err(|error| self.context.with(|ctx| describe(&ctx, error, bridge.disarm(), SETUP_BUDGET)));
@@ -427,12 +617,10 @@ impl Runtime {
         let _lent = bridge.lend(host);
         let (scripts, budget) = (&mut self.scripts, self.limits.call_budget);
         self.context.with(|ctx| {
-            let object = api.object.clone().restore(&ctx).ok()?;
-            let update = api.update.clone().restore(&ctx).ok()?;
+            let restored = RestoredApi::restore(api, &ctx).ok()?;
             let mut session = Session {
                 ctx,
-                api: object,
-                update,
+                api: restored,
                 scripts,
                 bridge: &bridge,
                 budget,
@@ -444,5 +632,99 @@ impl Runtime {
             }
             Some(f(&mut session))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::Environment;
+    use super::*;
+
+    #[derive(Default)]
+    struct StubHost {
+        env: Environment,
+    }
+
+    impl Host for StubHost {
+        fn layer_named(&self, _: &str) -> Option<LayerId> {
+            None
+        }
+        fn layer_with_id(&self, _: i64) -> Option<LayerId> {
+            None
+        }
+        fn layers(&self) -> Vec<LayerId> {
+            Vec::new()
+        }
+        fn get(&self, _: LayerId, _: Field<'_>) -> Datum {
+            Datum::Null
+        }
+        fn set(&mut self, _: LayerId, _: Field<'_>, _: Datum) {}
+        fn user_property(&self, _: &str) -> Value {
+            Value::Null
+        }
+        fn environment(&self) -> Environment {
+            self.env.clone()
+        }
+        fn read_script(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn log(&mut self, _: log::Level, _: &str) {}
+        fn storage_get(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn storage_set(&mut self, _: &str, _: Option<&str>) {}
+    }
+
+    #[test]
+    fn in_frame_batches_updates_and_tracks_timers() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut host = StubHost::default();
+        let id = runtime
+            .attach(
+                "let fired = 0; \
+                 export function init() { setTimeout(() => { fired = 1; }, 500); } \
+                 export function update(v) { return v + engine.frametime + fired; }",
+                Binding {
+                    layer: LayerId(0),
+                    field: Field::Alpha,
+                    value: Datum::Number(0.0),
+                    properties: &Value::Null,
+                },
+                &mut host,
+            )
+            .unwrap();
+        assert!(!runtime.has_timers());
+        assert_eq!(runtime.next_timer(), None);
+        runtime.init(&mut host);
+        assert!(runtime.has_timers());
+        let next = runtime.next_timer().unwrap();
+        assert!((next.as_secs_f64() - 0.5).abs() < 1e-3, "{next:?}");
+
+        host.env.time = 0.25;
+        host.env.frame_time = 0.25;
+        let out = runtime
+            .in_frame(|frame| {
+                frame.begin_frame(&mut host);
+                assert!(frame.has_timers());
+                let rem = frame.next_timer().unwrap();
+                assert!((rem.as_secs_f64() - 0.25).abs() < 1e-3, "{rem:?}");
+                frame.update(id, Datum::Number(1.0), &mut host)
+            })
+            .flatten();
+        assert_eq!(out, Some(Datum::Number(1.25)));
+
+        host.env.time = 0.6;
+        host.env.frame_time = 0.35;
+        let out = runtime
+            .in_frame(|frame| {
+                frame.begin_frame(&mut host);
+                assert!(!frame.has_timers());
+                assert_eq!(frame.next_timer(), None);
+                frame.update(id, Datum::Number(1.0), &mut host)
+            })
+            .flatten();
+        assert_eq!(out, Some(Datum::Number(2.35)));
+        assert!(!runtime.has_timers());
+        runtime.run_gc();
     }
 }

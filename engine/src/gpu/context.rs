@@ -21,10 +21,14 @@ impl std::error::Error for GpuError {}
 /// What the context can do.
 #[derive(Debug, Clone, Default)]
 pub struct Caps {
+    /// The GPU's vendor as the driver gives it.
+    pub vendor: String,
     /// The GPU's name as the driver gives it.
     pub renderer: String,
     /// The OpenGL version string.
     pub version: String,
+    /// Whether the context draws on a software renderer (`llvmpipe`, `softpipe`, `swrast`, `lavapipe`).
+    pub software: bool,
     /// DXT textures can be used compressed.
     pub s3tc: bool,
     /// Linked programs can be saved and restored.
@@ -33,6 +37,15 @@ pub struct Caps {
     pub max_texture_size: u32,
     /// Shaders without a `#version` compile with HLSL's implicit conversions allowed.
     pub lenient_shaders: bool,
+}
+
+/// Whether a GL `RENDERER` string names a software rasteriser.
+pub(crate) fn is_software_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("lavapipe")
 }
 
 /// What video memory is counted under.
@@ -125,17 +138,30 @@ impl Gl {
         }
     }
 
+    /// Sets the pack alignment for pixel readbacks (4 for 4-byte pixel formats).
+    pub(super) fn pack_alignment(&self, alignment: i32) {
+        // SAFETY: plain state on the current context.
+        unsafe {
+            self.raw().pixel_store_i32(glow::PACK_ALIGNMENT, alignment);
+        }
+    }
+
     pub(super) fn new(raw: glow::Context, compatibility: bool, loader: Loader) -> Self {
         // SAFETY: the context `raw` was loaded from is current (the caller made it so).
         let caps = unsafe {
             let extensions = raw.supported_extensions();
             let vendor = raw.get_parameter_string(glow::VENDOR);
+            let renderer = raw.get_parameter_string(glow::RENDERER);
+            let version = raw.get_parameter_string(glow::VERSION);
+            let software = is_software_renderer(&renderer);
             Caps {
                 // NVIDIA's compiler, given no #version in a compatibility context, takes
                 // HLSL's implicit conversions with a warning instead of an error.
                 lenient_shaders: compatibility && vendor.contains("NVIDIA"),
-                renderer: raw.get_parameter_string(glow::RENDERER),
-                version: raw.get_parameter_string(glow::VERSION),
+                vendor,
+                renderer,
+                version,
+                software,
                 s3tc: extensions.contains("GL_EXT_texture_compression_s3tc"),
                 program_binary: extensions.contains("GL_ARB_get_program_binary")
                     && raw.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) > 0,
@@ -190,12 +216,6 @@ impl Gl {
         };
         *slot = slot.saturating_add_signed(bytes);
         self.0.memory.set(memory);
-    }
-
-    /// Moves `bytes` from one class to another: the same memory, counted for what it is used for.
-    pub(crate) fn reclassify(&self, from: MemoryClass, to: MemoryClass, bytes: u64) {
-        self.account(from, -(bytes as i64));
-        self.account(to, bytes as i64);
     }
 
     /// Forgets the cached framebuffer and viewport: another surface is current now,
@@ -300,6 +320,10 @@ impl Gl {
     /// Returns how long the GPU took, so that a caller whose frames are light can
     /// stop asking: for those the naps cost more than the spin they avoid.
     pub fn wait_for_gpu(&self, patience: std::time::Duration) -> std::time::Duration {
+        if self.0.caps.software {
+            // A software rasteriser completes synchronously: fences and naps only add jitter.
+            return std::time::Duration::ZERO;
+        }
         let gl = &self.0.raw;
         let started = std::time::Instant::now();
         // SAFETY: a sync object is made, polled without blocking and deleted, all on the current context.
@@ -429,5 +453,21 @@ impl Gl {
                 self.0.raw.viewport(0, 0, size.0, size.1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_software_renderer;
+
+    #[test]
+    fn software_renderers_are_recognised() {
+        assert!(is_software_renderer("llvmpipe (LLVM 20.1.0, 256 bits)"));
+        assert!(is_software_renderer("softpipe"));
+        assert!(is_software_renderer("Mesa swrast"));
+        assert!(is_software_renderer("Lavapipe"));
+        assert!(!is_software_renderer("NVIDIA GeForce GTX 1060/PCIe/SSE2"));
+        assert!(!is_software_renderer("AMD Radeon Graphics (radeonsi)"));
+        assert!(!is_software_renderer("Mesa Intel(R) UHD Graphics"));
     }
 }

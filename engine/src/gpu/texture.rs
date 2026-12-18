@@ -4,6 +4,11 @@ use glow::HasContext;
 
 use super::{Gl, GpuError, MemoryClass};
 
+const COMPRESSED_RGB_S3TC_DXT1: u32 = 0x83F0;
+const COMPRESSED_RGBA_S3TC_DXT1: u32 = 0x83F1;
+const COMPRESSED_RGBA_S3TC_DXT3: u32 = 0x83F2;
+const COMPRESSED_RGBA_S3TC_DXT5: u32 = 0x83F3;
+
 /// How a texture's pixels are stored on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
@@ -21,6 +26,8 @@ pub enum TextureFormat {
     Dxt5,
     /// Four half floats a pixel: for buffers that hold more than 0..1.
     Rgba16F,
+    /// Packed RGB float (11/11/10 bits), four bytes a pixel, no alpha.
+    R11fG11fB10f,
 }
 
 impl TextureFormat {
@@ -35,6 +42,7 @@ impl TextureFormat {
             TextureFormat::Dxt1 => blocks * 8,
             TextureFormat::Dxt3 | TextureFormat::Dxt5 => blocks * 16,
             TextureFormat::Rgba16F => w * h * 8,
+            TextureFormat::R11fG11fB10f => w * h * 4,
         }
     }
 
@@ -44,10 +52,13 @@ impl TextureFormat {
             TextureFormat::Rgba8 => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
             TextureFormat::Rg8 => (glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
             TextureFormat::R8 => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
-            TextureFormat::Dxt1 => (0x83F1, 0, 0),
-            TextureFormat::Dxt3 => (0x83F2, 0, 0),
-            TextureFormat::Dxt5 => (0x83F3, 0, 0),
+            TextureFormat::Dxt1 => (COMPRESSED_RGBA_S3TC_DXT1, 0, 0),
+            TextureFormat::Dxt3 => (COMPRESSED_RGBA_S3TC_DXT3, 0, 0),
+            TextureFormat::Dxt5 => (COMPRESSED_RGBA_S3TC_DXT5, 0, 0),
             TextureFormat::Rgba16F => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
+            TextureFormat::R11fG11fB10f => {
+                (glow::R11F_G11F_B10F, glow::RGB, glow::UNSIGNED_INT_10F_11F_11F_REV)
+            }
         }
     }
 
@@ -63,6 +74,166 @@ pub struct Sampling {
     pub clamp: bool,
     /// Do not filter between pixels.
     pub nearest: bool,
+}
+
+/// A texture being uploaded one mipmap level at a time.
+///
+/// Streaming levels lets callers release each decoded mip before decoding the next
+/// instead of keeping the whole mip chain resident in RAM. If dropped before
+/// [`finish`](Self::finish), the unfinished GL texture is deleted automatically.
+pub struct TextureUpload {
+    gl: Gl,
+    raw: Option<glow::Texture>,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    internal: u32,
+    compress_rgba: bool,
+    bytes: u64,
+    levels: u32,
+    max_level: u32,
+}
+
+impl TextureUpload {
+    /// Uploads one mipmap `level` of size `width`x`height`.
+    pub fn level(&mut self, level: u32, width: u32, height: u32, pixels: &[u8]) -> Result<(), GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError(format!("texture level {level} has zero size ({width}x{height})")));
+        }
+        let raw = self.raw.expect("texture upload already finished");
+        let needed = if self.compress_rgba {
+            TextureFormat::Rgba8.level_size(width, height)
+        } else {
+            self.format.level_size(width, height)
+        };
+        if (pixels.len() as u64) < needed {
+            return Err(GpuError(format!(
+                "texture level {level} holds {} bytes, {needed} needed",
+                pixels.len()
+            )));
+        }
+        let pixels = &pixels[..needed as usize];
+        self.gl.bind_texture(15, raw);
+        let level_bytes = if self.compress_rgba {
+            self.gl.tight_rows();
+            // SAFETY: context is current, `raw` is bound on unit 15, and `pixels` holds a full RGBA8 level.
+            unsafe {
+                self.gl.raw().tex_image_2d(
+                    glow::TEXTURE_2D,
+                    level as i32,
+                    self.internal as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(pixels)),
+                );
+            }
+            compressed_level_bytes(&self.gl, level, width, height, self.format)
+        } else if self.format.compressed() {
+            // SAFETY: context is current, `raw` is bound, and `pixels` holds the exact compressed byte count.
+            unsafe {
+                self.gl.raw().compressed_tex_image_2d(
+                    glow::TEXTURE_2D,
+                    level as i32,
+                    self.internal as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    pixels.len() as i32,
+                    pixels,
+                );
+            }
+            needed
+        } else {
+            let (_, upload, kind) = self.format.gl();
+            self.gl.tight_rows();
+            // SAFETY: context is current, `raw` is bound, rows are tight, and `pixels` holds the full level.
+            unsafe {
+                self.gl.raw().tex_image_2d(
+                    glow::TEXTURE_2D,
+                    level as i32,
+                    self.internal as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    upload,
+                    kind,
+                    glow::PixelUnpackData::Slice(Some(pixels)),
+                );
+            }
+            needed
+        };
+        self.bytes += level_bytes;
+        self.levels += 1;
+        self.max_level = self.max_level.max(level);
+        Ok(())
+    }
+
+    /// Completes the texture, sets sampling and optional channel swizzle, and accounts its video memory.
+    pub fn finish(mut self, sampling: Sampling, swizzle: Option<[u32; 4]>) -> Result<Texture, GpuError> {
+        if self.levels == 0 {
+            return Err(GpuError("a texture needs at least one level".to_owned()));
+        }
+        let raw = self.raw.take().expect("texture upload already finished");
+        self.gl.bind_texture(15, raw);
+        // SAFETY: plain parameter change on the texture bound above.
+        unsafe {
+            self.gl.raw().tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, self.max_level as i32);
+        }
+        let texture = Texture {
+            gl: self.gl.clone(),
+            raw,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            bytes: self.bytes,
+            class: MemoryClass::Textures,
+            levels: self.levels,
+        };
+        texture.set_sampling(sampling, self.levels > 1);
+        if let Some(swizzle) = swizzle {
+            texture.set_swizzle(swizzle);
+        }
+        self.gl.account(MemoryClass::Textures, self.bytes as i64);
+        Ok(texture)
+    }
+}
+
+impl Drop for TextureUpload {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.gl.forget_texture(raw);
+            // SAFETY: the unfinished texture belongs to the current context.
+            unsafe { self.gl.raw().delete_texture(raw) };
+        }
+    }
+}
+
+/// Queries the driver for the actual compressed byte size of `level` on the currently bound 2D texture.
+fn compressed_level_bytes(gl: &Gl, level: u32, width: u32, height: u32, format: TextureFormat) -> u64 {
+    type GetTexLevelParameteriv = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+    let addr = gl.proc_address(c"glGetTexLevelParameteriv");
+    if addr.is_null() {
+        return format.level_size(width, height);
+    }
+    // SAFETY: `glGetTexLevelParameteriv` is a core OpenGL function with this signature
+    // and the target texture is currently bound on `GL_TEXTURE_2D`.
+    unsafe {
+        let get_param: GetTexLevelParameteriv = std::mem::transmute(addr);
+        let mut is_compressed = 0i32;
+        get_param(glow::TEXTURE_2D, level as i32, glow::TEXTURE_COMPRESSED, &mut is_compressed);
+        if is_compressed != 0 {
+            let mut size = 0i32;
+            get_param(glow::TEXTURE_2D, level as i32, glow::TEXTURE_COMPRESSED_IMAGE_SIZE, &mut size);
+            if size > 0 {
+                return size as u64;
+            }
+            return format.level_size(width, height);
+        }
+        TextureFormat::Rgba8.level_size(width, height)
+    }
 }
 
 /// A texture on the GPU. Deleted when dropped.
@@ -82,16 +253,13 @@ pub struct Texture {
 }
 
 impl Texture {
-    /// Uploads `levels` (width, height, pixels), largest first, as one texture.
-    pub fn from_levels(
+    /// Starts uploading a texture one mipmap level at a time.
+    pub fn begin_upload(
         gl: &Gl,
         format: TextureFormat,
-        levels: &[(u32, u32, &[u8])],
-        sampling: Sampling,
-    ) -> Result<Self, GpuError> {
-        let Some(&(width, height, _)) = levels.first() else {
-            return Err(GpuError("a texture needs at least one level".to_owned()));
-        };
+        width: u32,
+        height: u32,
+    ) -> Result<TextureUpload, GpuError> {
         if format.compressed() && !gl.caps().s3tc {
             return Err(GpuError("this GPU cannot use DXT-compressed textures".to_owned()));
         }
@@ -101,67 +269,105 @@ impl Texture {
                 "a {width}x{height} texture is outside what this GPU takes (up to {limit})"
             )));
         }
-        let (internal, upload, kind) = format.gl();
-        let mut bytes = 0;
-        gl.tight_rows();
-        // SAFETY: the context is current; every slice handed to GL is checked to hold
-        // what the call reads, and rows were just declared tight.
-        let raw = unsafe {
-            let raw = gl.raw().create_texture().map_err(GpuError)?;
-            gl.bind_texture(15, raw);
-            for (level, &(w, h, pixels)) in levels.iter().enumerate() {
-                let needed = format.level_size(w, h);
-                if (pixels.len() as u64) < needed {
-                    gl.forget_texture(raw);
-                    gl.raw().delete_texture(raw);
-                    return Err(GpuError(format!(
-                        "texture level {level} holds {} bytes, {needed} needed",
-                        pixels.len()
-                    )));
-                }
-                let pixels = &pixels[..needed as usize];
-                if format.compressed() {
-                    gl.raw().compressed_tex_image_2d(
-                        glow::TEXTURE_2D,
-                        level as i32,
-                        internal as i32,
-                        w as i32,
-                        h as i32,
-                        0,
-                        pixels.len() as i32,
-                        pixels,
-                    );
-                } else {
-                    gl.raw().tex_image_2d(
-                        glow::TEXTURE_2D,
-                        level as i32,
-                        internal as i32,
-                        w as i32,
-                        h as i32,
-                        0,
-                        upload,
-                        kind,
-                        glow::PixelUnpackData::Slice(Some(pixels)),
-                    );
-                }
-                bytes += needed;
-            }
-            gl.raw().tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, levels.len() as i32 - 1);
-            raw
-        };
-        let texture = Self {
+        let (internal, _, _) = format.gl();
+        // SAFETY: the context is current.
+        let raw = unsafe { gl.raw().create_texture().map_err(GpuError)? };
+        Ok(TextureUpload {
             gl: gl.clone(),
-            raw,
+            raw: Some(raw),
             width,
             height,
             format,
-            bytes,
-            class: MemoryClass::Textures,
-            levels: levels.len() as u32,
+            internal,
+            compress_rgba: false,
+            bytes: 0,
+            levels: 0,
+            max_level: 0,
+        })
+    }
+
+    /// Starts uploading RGBA8 mipmap levels to be compressed online by the driver into S3TC
+    /// (`DXT1` when `opaque`, `DXT5` when translucent).
+    pub fn begin_compressed_rgba_upload(
+        gl: &Gl,
+        width: u32,
+        height: u32,
+        opaque: bool,
+    ) -> Result<TextureUpload, GpuError> {
+        if !gl.caps().s3tc {
+            return Err(GpuError("this GPU cannot use DXT-compressed textures".to_owned()));
+        }
+        let limit = gl.caps().max_texture_size;
+        if width == 0 || height == 0 || width > limit || height > limit {
+            return Err(GpuError(format!(
+                "a {width}x{height} texture is outside what this GPU takes (up to {limit})"
+            )));
+        }
+        let (format, internal) = if opaque {
+            (TextureFormat::Dxt1, COMPRESSED_RGB_S3TC_DXT1)
+        } else {
+            (TextureFormat::Dxt5, COMPRESSED_RGBA_S3TC_DXT5)
         };
-        texture.set_sampling(sampling, levels.len() > 1);
-        gl.account(MemoryClass::Textures, bytes as i64);
-        Ok(texture)
+        // SAFETY: the context is current.
+        let raw = unsafe { gl.raw().create_texture().map_err(GpuError)? };
+        Ok(TextureUpload {
+            gl: gl.clone(),
+            raw: Some(raw),
+            width,
+            height,
+            format,
+            internal,
+            compress_rgba: true,
+            bytes: 0,
+            levels: 0,
+            max_level: 0,
+        })
+    }
+
+    /// Uploads `levels` (width, height, pixels), largest first, as one texture.
+    pub fn from_levels(
+        gl: &Gl,
+        format: TextureFormat,
+        levels: &[(u32, u32, &[u8])],
+        sampling: Sampling,
+    ) -> Result<Self, GpuError> {
+        Self::from_levels_swizzled(gl, format, levels, sampling, None)
+    }
+
+    /// Like [`from_levels`](Self::from_levels), with an optional `GL_TEXTURE_SWIZZLE_RGBA` mask.
+    pub fn from_levels_swizzled(
+        gl: &Gl,
+        format: TextureFormat,
+        levels: &[(u32, u32, &[u8])],
+        sampling: Sampling,
+        swizzle: Option<[u32; 4]>,
+    ) -> Result<Self, GpuError> {
+        let Some(&(width, height, _)) = levels.first() else {
+            return Err(GpuError("a texture needs at least one level".to_owned()));
+        };
+        let mut upload = Self::begin_upload(gl, format, width, height)?;
+        for (level, &(w, h, pixels)) in levels.iter().enumerate() {
+            upload.level(level as u32, w, h, pixels)?;
+        }
+        upload.finish(sampling, swizzle)
+    }
+
+    /// Uploads RGBA8 `levels` and asks the driver to store them S3TC-compressed
+    /// (`DXT1` when `opaque`, `DXT5` when translucent).
+    pub fn from_rgba_compressed(
+        gl: &Gl,
+        levels: &[(u32, u32, &[u8])],
+        sampling: Sampling,
+        opaque: bool,
+    ) -> Result<Self, GpuError> {
+        let Some(&(width, height, _)) = levels.first() else {
+            return Err(GpuError("a texture needs at least one level".to_owned()));
+        };
+        let mut upload = Self::begin_compressed_rgba_upload(gl, width, height, opaque)?;
+        for (level, &(w, h, pixels)) in levels.iter().enumerate() {
+            upload.level(level as u32, w, h, pixels)?;
+        }
+        upload.finish(sampling, None)
     }
 
     /// A texture with storage and no contents, counted under `class`.
@@ -246,11 +452,78 @@ impl Texture {
         Ok(())
     }
 
+    /// Replaces level 0 of an `Rgba8` texture directly from `BGRA` pixels with row stride `stride_bytes`
+    /// (pass `0` for tightly packed rows).
+    pub fn write_bgra(&self, pixels: &[u8], stride_bytes: usize) -> Result<(), GpuError> {
+        if self.format != TextureFormat::Rgba8 {
+            return Err(GpuError("BGRA upload requires an Rgba8 texture".to_owned()));
+        }
+        let row_bytes = (self.width as usize) * 4;
+        let stride = if stride_bytes == 0 { row_bytes } else { stride_bytes };
+        if stride < row_bytes || !stride.is_multiple_of(4) {
+            return Err(GpuError(format!("invalid BGRA stride {stride} for row width {row_bytes} bytes")));
+        }
+        let needed = (self.height as usize - 1) * stride + row_bytes;
+        if pixels.len() < needed {
+            return Err(GpuError(format!("BGRA pixel buffer holds {} bytes, {needed} needed", pixels.len())));
+        }
+        let row_length = if stride == row_bytes { 0 } else { (stride / 4) as i32 };
+        self.gl.bind_texture(15, self.raw);
+        // SAFETY: `pixels` holds all `height` rows at `stride` bytes, and `UNPACK_ROW_LENGTH` is restored to 0.
+        unsafe {
+            let gl = self.gl.raw();
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            if row_length != 0 {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_length);
+            }
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                glow::BGRA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&pixels[..needed])),
+            );
+            if row_length != 0 {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets `GL_TEXTURE_SWIZZLE_RGBA` (for example `[RED, RED, RED, ONE]` on an `R8` luminance texture).
+    pub fn set_swizzle(&self, swizzle: [u32; 4]) {
+        let values = swizzle.map(|channel| channel as i32);
+        self.gl.bind_texture(15, self.raw);
+        // SAFETY: plain parameter change on the texture bound above.
+        unsafe {
+            self.gl.raw().tex_parameter_i32_slice(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_RGBA, &values);
+        }
+    }
+
+    /// Forces trilinear mipmap filtering (`GL_LINEAR_MIPMAP_LINEAR`), even on software
+    /// renderers where regular textures default to `GL_LINEAR_MIPMAP_NEAREST`.
+    pub fn set_trilinear(&self) {
+        self.gl.bind_texture(15, self.raw);
+        // SAFETY: plain parameter change on the texture bound above.
+        unsafe {
+            self.gl.raw().tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR_MIPMAP_LINEAR as i32,
+            );
+        }
+    }
+
     /// Changes how the texture is sampled.
     pub fn set_sampling(&self, sampling: Sampling, mipmaps: bool) {
         let wrap = if sampling.clamp { glow::CLAMP_TO_EDGE } else { glow::REPEAT } as i32;
         let (min, mag) = match (sampling.nearest, mipmaps) {
             (true, _) => (glow::NEAREST, glow::NEAREST),
+            (false, true) if self.gl.caps().software => (glow::LINEAR_MIPMAP_NEAREST, glow::LINEAR),
             (false, true) => (glow::LINEAR_MIPMAP_LINEAR, glow::LINEAR),
             (false, false) => (glow::LINEAR, glow::LINEAR),
         };
@@ -282,5 +555,24 @@ impl Drop for Texture {
         self.gl.account(self.class, -(self.bytes as i64));
         // SAFETY: the texture belongs to the process's one context, which is current on this thread.
         unsafe { self.gl.raw().delete_texture(self.raw) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextureFormat;
+
+    #[test]
+    fn format_level_sizes_match_storage() {
+        assert_eq!(TextureFormat::Rgba8.level_size(1920, 1080), 1920 * 1080 * 4);
+        assert_eq!(TextureFormat::Rg8.level_size(1920, 1080), 1920 * 1080 * 2);
+        assert_eq!(TextureFormat::R8.level_size(1920, 1080), 1920 * 1080);
+        assert_eq!(TextureFormat::Rgba16F.level_size(1920, 1080), 1920 * 1080 * 8);
+        assert_eq!(TextureFormat::R11fG11fB10f.level_size(1920, 1080), 1920 * 1080 * 4);
+        assert_eq!(TextureFormat::Dxt1.level_size(4, 4), 8);
+        assert_eq!(TextureFormat::Dxt1.level_size(1, 1), 8);
+        assert_eq!(TextureFormat::Dxt5.level_size(5, 5), 4 * 16);
+        assert!(!TextureFormat::R11fG11fB10f.compressed());
+        assert!(TextureFormat::Dxt1.compressed());
     }
 }

@@ -42,7 +42,12 @@ pub(crate) struct TextStyleSpec {
 /// The text of a layer, what it is drawn with, and the texture it is drawn into.
 pub(crate) struct TextState {
     pub(crate) text: String,
-    pub(crate) font: Rc<FontVec>,
+    /// Kept while the text can change; dropped after first rasterisation for static text.
+    pub(crate) font: Option<Rc<FontVec>>,
+    /// The font key that loaded cleanly, so a dropped static font can be reloaded on demand.
+    pub(crate) font_name: String,
+    /// Whether the text is static (never driven by properties, animations, or scripts).
+    pub(crate) static_text: bool,
     pub(crate) style: TextStyleSpec,
     /// The box the text is laid out in, in scene units: what the text takes, and the
     /// padding around it.
@@ -50,21 +55,71 @@ pub(crate) struct TextState {
     pub(crate) surface: Rc<TextSurface>,
     /// The text changed since the texture was made.
     pub(crate) dirty: bool,
+    /// Reusable coverage scratch buffer for dynamic text updates.
+    scratch: Vec<u8>,
 }
 
 impl TextState {
+    pub(crate) fn new(
+        text: String,
+        font: Rc<FontVec>,
+        font_name: String,
+        static_text: bool,
+        style: TextStyleSpec,
+        size: [f32; 2],
+        surface: Rc<TextSurface>,
+    ) -> Self {
+        Self {
+            text,
+            font: Some(font),
+            font_name,
+            static_text,
+            style,
+            size,
+            surface,
+            dirty: true,
+            scratch: Vec::new(),
+        }
+    }
+
     /// The box `text` needs in this layer's style.
     pub(crate) fn fit(font: &FontVec, text: &str, style: &TextStyleSpec) -> [f32; 2] {
         let [width, height] = measure(font, text, style);
         [width + 2.0 * style.padding, height + 2.0 * style.padding]
     }
 
+    /// Ensures the font is loaded, reloading by key when static text had released it.
+    pub(crate) fn ensure_font(
+        &mut self,
+        share: &mut crate::share::Share,
+        files: &crate::read::Files,
+    ) -> Option<Rc<FontVec>> {
+        if let Some(font) = &self.font {
+            return Some(font.clone());
+        }
+        let loaded = share.font(files, &self.font_name)?;
+        if !self.static_text {
+            self.font = Some(loaded.clone());
+        }
+        Some(loaded)
+    }
+
     /// Fits the box to the text as it is now; whether the box changed.
-    pub(crate) fn refit(&mut self) -> bool {
-        let size = Self::fit(&self.font, &self.text, &self.style);
+    pub(crate) fn refit(&mut self, font: &FontVec) -> bool {
+        let size = Self::fit(font, &self.text, &self.style);
         let changed = size != self.size;
         self.size = size;
         changed
+    }
+
+    /// Drops the GPU texture and scratch buffer (and static font) for deep pause.
+    pub(crate) fn evict(&mut self) {
+        *self.surface.texture.borrow_mut() = None;
+        self.dirty = true;
+        self.scratch = Vec::new();
+        if self.static_text {
+            self.font = None;
+        }
     }
 
     /// Where the box's centre is from the layer's origin. The origin is where the
@@ -143,18 +198,21 @@ pub(crate) fn measure(font: &FontVec, text: &str, style: &TextStyleSpec) -> [f32
 }
 
 /// Coverage of `text` laid out in a box of `size` scene units, at `density` pixels a
-/// unit: (width, height, one byte a pixel, rows top to bottom).
-pub(crate) fn rasterize(
+/// unit, written into `pixels` (one byte a pixel, rows top to bottom).
+pub(crate) fn rasterize_into(
     font: &FontVec,
     text: &str,
     style: &TextStyleSpec,
     size: [f32; 2],
     density: f32,
-) -> (u32, u32, Vec<u8>) {
+    pixels: &mut Vec<u8>,
+) -> (u32, u32) {
     let density = density.clamp(0.05, 4.0);
     let width = ((size[0] * density).ceil() as u32).clamp(1, MAX_SIDE);
     let height = ((size[1] * density).ceil() as u32).clamp(1, MAX_SIDE);
-    let mut pixels = vec![0u8; (width * height) as usize];
+    let len = (width * height) as usize;
+    pixels.clear();
+    pixels.resize(len, 0);
     let padding = style.padding * density;
     let inner = ((width as f32 - 2.0 * padding).max(1.0), (height as f32 - 2.0 * padding).max(1.0));
     let scale = scale_of(font, style, density);
@@ -192,37 +250,67 @@ pub(crate) fn rasterize(
             });
         }
     }
+    (width, height)
+}
+
+/// Coverage of `text` laid out in a box of `size` scene units, at `density` pixels a
+/// unit: (width, height, one byte a pixel, rows top to bottom).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rasterize(
+    font: &FontVec,
+    text: &str,
+    style: &TextStyleSpec,
+    size: [f32; 2],
+    density: f32,
+) -> (u32, u32, Vec<u8>) {
+    let mut pixels = Vec::new();
+    let (width, height) = rasterize_into(font, text, style, size, density, &mut pixels);
     (width, height, pixels)
 }
 
 impl TextState {
-    /// Draws the text into its texture again if it changed.
-    pub(crate) fn refresh(&mut self, gl: &Gl, density: f32) {
+    /// Draws the text into its texture again if it changed. Returns whether a static
+    /// font handle was released so the caller can sweep unused fonts from the cache.
+    pub(crate) fn refresh(&mut self, gl: &Gl, font: &FontVec, density: f32) -> bool {
         if !self.dirty {
-            return;
+            return false;
         }
         self.dirty = false;
-        let (width, height, pixels) = rasterize(&self.font, &self.text, &self.style, self.size, density);
+        let (width, height) =
+            rasterize_into(font, &self.text, &self.style, self.size, density, &mut self.scratch);
         let mut slot = self.surface.texture.borrow_mut();
         // A texture of the same size is written into; another size needs a new one.
         if let Some(texture) = slot.as_ref().filter(|t| t.width == width && t.height == height) {
-            let _ = texture.write(&pixels);
-            return;
+            let _ = texture.write(&self.scratch);
+        } else {
+            match Texture::from_levels(
+                gl,
+                TextureFormat::R8,
+                &[(width, height, &self.scratch)],
+                Sampling { clamp: true, nearest: false },
+            ) {
+                Ok(texture) => *slot = Some(texture),
+                Err(error) => log::warn!("text layer: {error}"),
+            }
         }
-        match Texture::from_levels(
-            gl,
-            TextureFormat::R8,
-            &[(width, height, &pixels)],
-            Sampling { clamp: true, nearest: false },
-        ) {
-            Ok(texture) => *slot = Some(texture),
-            Err(error) => log::warn!("text layer: {error}"),
+        drop(slot);
+        if self.static_text {
+            self.scratch = Vec::new();
+            self.font = None;
+            true
+        } else {
+            false
         }
     }
 }
 
-/// The file a system font name stands for, asked of fontconfig.
+/// The file a system font name stands for, asked of fontconfig and cached per process.
 pub(crate) fn system_font(name: &str) -> Option<std::path::PathBuf> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
     // `systemfont_arial`, `systemfont_comicsans` ...
     let family = match name.strip_prefix("systemfont_").unwrap_or(name) {
         "comicsans" => "Comic Sans MS",
@@ -230,13 +318,25 @@ pub(crate) fn system_font(name: &str) -> Option<std::path::PathBuf> {
         "couriernew" => "Courier New",
         other => other,
     };
-    let output = std::process::Command::new("fc-match")
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(family)
+    {
+        return cached.clone();
+    }
+    let found = std::process::Command::new("fc-match")
         .args(["--format", "%{file}", family])
         .stdin(std::process::Stdio::null())
         .output()
-        .ok()?;
-    let path = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    path.is_file().then_some(path)
+        .ok()
+        .and_then(|output| {
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            path.is_file().then_some(path)
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(family.to_owned(), found.clone());
+    }
+    found
 }
 
 #[cfg(test)]
@@ -335,5 +435,28 @@ mod wrapping {
         assert!(glyphs >= "onetwothreefourfivesix".len(), "no letter is lost at a break");
         let long_word = lines(&scaled, "incomprehensibilities", Some(10.0));
         assert_eq!(long_word.len(), 1, "a word with nowhere to break stays whole");
+    }
+
+    #[test]
+    fn rasterize_into_reuses_scratch_capacity() {
+        let Some(path) = system_font("sans") else { return };
+        let Ok(font) = FontVec::try_from_vec(std::fs::read(path).unwrap_or_default()) else { return };
+        let style =
+            TextStyleSpec { point_size: 8.0, horizontal: 0, vertical: 0, padding: 0.0, max_width: 0.0 };
+        let mut scratch = Vec::new();
+        let (w1, h1) = rasterize_into(&font, "12:00", &style, [200.0, 80.0], 1.0, &mut scratch);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+        let (w2, h2) = rasterize_into(&font, "12:01", &style, [200.0, 80.0], 1.0, &mut scratch);
+        assert_eq!((w1, h1), (w2, h2));
+        assert_eq!(scratch.as_ptr(), ptr_before, "same-size dynamic text reuses scratch buffer");
+        assert_eq!(scratch.capacity(), cap_before);
+    }
+
+    #[test]
+    fn system_font_lookup_is_cached_and_consistent() {
+        let first = system_font("systemfont_sans");
+        let second = system_font("sans");
+        assert_eq!(first, second);
     }
 }

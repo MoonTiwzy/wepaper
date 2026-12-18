@@ -48,16 +48,153 @@ impl Default for Look {
     }
 }
 
-/// Mirrors an RGBA picture `width` pixels wide left to right, in place: what the
-/// look's pass does to a mirrored output's frame, for a snapshot, which has no pass.
+/// Mirrors an RGBA/BGRA picture `width` pixels wide left to right, in place: what
+/// the look's pass does to a mirrored output's frame, for a snapshot, which has no pass.
 pub fn mirror_rows(rgba: &mut [u8], width: usize) {
+    if width <= 1 {
+        return;
+    }
     for row in rgba.chunks_exact_mut(width * 4) {
-        for x in 0..width / 2 {
-            let (left, right) = (x * 4, (width - 1 - x) * 4);
-            for c in 0..4 {
-                row.swap(left + c, right + c);
+        row.as_chunks_mut::<4>().0.reverse();
+    }
+}
+
+fn mirror_rows_strided_4(buf: &mut [u8], stride: usize, width: usize, height: usize) {
+    let row_bytes = width.saturating_mul(4);
+    if width <= 1 || stride < row_bytes {
+        return;
+    }
+    for y in 0..height {
+        let at = y * stride;
+        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+        row.as_chunks_mut::<4>().0.reverse();
+    }
+}
+
+fn mirror_rows_rgb(rgb: &mut [u8], width: usize) {
+    if width <= 1 {
+        return;
+    }
+    for row in rgb.chunks_exact_mut(width * 3) {
+        row.as_chunks_mut::<3>().0.reverse();
+    }
+}
+
+fn brightness_contrast_lut(brightness: f32, contrast: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = (((i as f32 / 255.0 - 0.5) * contrast + 0.5) * brightness).clamp(0.0, 1.0);
+        *slot = (v * 255.0).round() as u8;
+    }
+    lut
+}
+
+/// Fused Q12 fixed-point affine colour matrix `M * [r, g, b] + bias` matching [`SHADER`].
+fn color_matrix(look: &Look) -> ([[i32; 3]; 3], i32) {
+    const K: f32 = 0.57735;
+    const K2: f32 = K * K;
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    const Q: f32 = 4096.0;
+
+    let (s, c) = look.hue.to_radians().sin_cos();
+    let d = (1.0 - c) * K2;
+    let ks = K * s;
+    let h = [[c + d, d - ks, d + ks], [d + ks, c + d, d - ks], [d - ks, d + ks, c + d]];
+    let sat = look.saturation;
+    let inv = 1.0 - sat;
+    let s_mat: [[f32; 3]; 3] =
+        std::array::from_fn(|i| std::array::from_fn(|j| inv * LUMA[j] + if i == j { sat } else { 0.0 }));
+    let scale = look.contrast * look.brightness;
+    let m: [[i32; 3]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let sum = s_mat[i][0] * h[0][j] + s_mat[i][1] * h[1][j] + s_mat[i][2] * h[2][j];
+            (sum * scale * Q).round() as i32
+        })
+    });
+    let bias = (0.5 * (1.0 - look.contrast) * look.brightness * 255.0 * Q).round() as i32 + 2048;
+    (m, bias)
+}
+
+/// Applies `look` (mirror and colour adjustments) in place to a row-strided
+/// `XRGB8888`/`BGRA` buffer (bytes `[B, G, R, A]`), leaving the fourth byte untouched.
+pub fn apply_cpu_bgra(buf: &mut [u8], stride: usize, width: u32, height: u32, look: &Look) {
+    if look.plain_picture() || width == 0 || height == 0 {
+        return;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w.saturating_mul(4);
+    if stride < row_bytes {
+        return;
+    }
+    if look.flip {
+        mirror_rows_strided_4(buf, stride, w, h);
+    }
+    let plain_color =
+        look.brightness == 1.0 && look.contrast == 1.0 && look.saturation == 1.0 && look.hue == 0.0;
+    if plain_color {
+        return;
+    }
+    if look.hue == 0.0 && look.saturation == 1.0 {
+        let lut = brightness_contrast_lut(look.brightness, look.contrast);
+        for y in 0..h {
+            let at = y * stride;
+            let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+            for px in row.as_chunks_mut::<4>().0 {
+                px[0] = lut[usize::from(px[0])];
+                px[1] = lut[usize::from(px[1])];
+                px[2] = lut[usize::from(px[2])];
             }
         }
+        return;
+    }
+    let (m, bias) = color_matrix(look);
+    for y in 0..h {
+        let at = y * stride;
+        let Some(row) = buf.get_mut(at..at + row_bytes) else { break };
+        for px in row.as_chunks_mut::<4>().0 {
+            let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+            let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
+            let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
+            let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
+            px[0] = b_out;
+            px[1] = g_out;
+            px[2] = r_out;
+        }
+    }
+}
+
+/// Applies `look` (mirror and colour adjustments) in place to a tightly packed
+/// RGB buffer (`width` pixels per row, bytes `[R, G, B]`).
+pub fn apply_cpu_rgb(buf: &mut [u8], width: u32, look: &Look) {
+    if look.plain_picture() || width == 0 {
+        return;
+    }
+    if look.flip {
+        mirror_rows_rgb(buf, width as usize);
+    }
+    let plain_color =
+        look.brightness == 1.0 && look.contrast == 1.0 && look.saturation == 1.0 && look.hue == 0.0;
+    if plain_color {
+        return;
+    }
+    if look.hue == 0.0 && look.saturation == 1.0 {
+        let lut = brightness_contrast_lut(look.brightness, look.contrast);
+        for px in buf.as_chunks_mut::<3>().0 {
+            px[0] = lut[usize::from(px[0])];
+            px[1] = lut[usize::from(px[1])];
+            px[2] = lut[usize::from(px[2])];
+        }
+        return;
+    }
+    let (m, bias) = color_matrix(look);
+    for px in buf.as_chunks_mut::<3>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        let r_out = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let g_out = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        let b_out = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + bias) >> 12).clamp(0, 255) as u8;
+        px[0] = r_out;
+        px[1] = g_out;
+        px[2] = b_out;
     }
 }
 
@@ -177,12 +314,14 @@ impl Look {
 
     /// Hands the picture's part of the look to the pass that applies it.
     pub fn apply(&self, pass: &mut PostPass) {
+        let (hue_sin, hue_cos) = self.hue.to_radians().sin_cos();
         for (name, value) in [
             ("u_Flip", f32::from(u8::from(self.flip))),
             ("u_Brightness", self.brightness),
             ("u_Contrast", self.contrast),
             ("u_Saturation", self.saturation),
-            ("u_Hue", self.hue.to_radians()),
+            ("u_HueCos", hue_cos),
+            ("u_HueSin", hue_sin),
         ] {
             pass.set(name, value);
         }
@@ -196,7 +335,8 @@ uniform float u_Flip;
 uniform float u_Brightness;
 uniform float u_Contrast;
 uniform float u_Saturation;
-uniform float u_Hue;
+uniform float u_HueCos;
+uniform float u_HueSin;
 in vec2 v_TexCoord;
 out vec4 color;
 void main() {
@@ -205,8 +345,7 @@ void main() {
     vec3 rgb = texture(u_Frame, at).rgb;
     // The hue turns about the grey axis.
     vec3 axis = vec3(0.57735);
-    float c = cos(u_Hue);
-    rgb = rgb * c + cross(axis, rgb) * sin(u_Hue) + axis * dot(axis, rgb) * (1.0 - c);
+    rgb = rgb * u_HueCos + cross(axis, rgb) * u_HueSin + axis * dot(axis, rgb) * (1.0 - u_HueCos);
     float grey = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     rgb = mix(vec3(grey), rgb, u_Saturation);
     rgb = (rgb - 0.5) * u_Contrast + 0.5;
@@ -293,5 +432,83 @@ mod tests {
         assert_eq!(Look::from_value(&look.to_value()), look);
         // A state file from before there were looks.
         assert_eq!(Look::from_value(&Value::Null), Look::default());
+    }
+
+    fn shader_ref_pixel(rgb: [u8; 3], look: &Look) -> [u8; 3] {
+        let (mut r, mut g, mut b) = (rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
+        let k = 0.57735f32;
+        let (s, c) = look.hue.to_radians().sin_cos();
+        let dot = k * (r + g + b);
+        let (cx, cy, cz) = (k * (b - g), k * (r - b), k * (g - r));
+        let (nr, ng, nb) = (
+            r * c + cx * s + k * dot * (1.0 - c),
+            g * c + cy * s + k * dot * (1.0 - c),
+            b * c + cz * s + k * dot * (1.0 - c),
+        );
+        let grey = nr * 0.2126 + ng * 0.7152 + nb * 0.0722;
+        r = grey + (nr - grey) * look.saturation;
+        g = grey + (ng - grey) * look.saturation;
+        b = grey + (nb - grey) * look.saturation;
+        let finish = |v: f32| (((v - 0.5) * look.contrast + 0.5) * look.brightness).clamp(0.0, 1.0);
+        [
+            (finish(r) * 255.0).round() as u8,
+            (finish(g) * 255.0).round() as u8,
+            (finish(b) * 255.0).round() as u8,
+        ]
+    }
+
+    #[test]
+    fn cpu_look_matches_shader_for_rgb_and_strided_bgra() {
+        let samples = [[255, 0, 0], [40, 180, 90], [10, 20, 240], [200, 200, 200]];
+        for look in [
+            Look { brightness: 1.4, contrast: 0.8, ..Look::default() },
+            Look { flip: true, ..Look::default() },
+            Look {
+                flip: true,
+                hue: 75.0,
+                saturation: 1.5,
+                contrast: 1.2,
+                brightness: 0.9,
+                ..Look::default()
+            },
+            Look { hue: -120.0, saturation: 0.0, contrast: 1.0, brightness: 1.0, ..Look::default() },
+        ] {
+            let mut rgb: Vec<u8> = samples.iter().flatten().copied().collect();
+            apply_cpu_rgb(&mut rgb, 2, &look);
+            let mut bgra = Vec::new();
+            for row in samples.as_chunks::<2>().0 {
+                for p in row {
+                    bgra.extend_from_slice(&[p[2], p[1], p[0], 0x7F]);
+                }
+                bgra.extend_from_slice(&[0xEE, 0xFF]); // stride padding
+            }
+            apply_cpu_bgra(&mut bgra, 10, 2, 2, &look);
+
+            let mut expected = samples;
+            if look.flip {
+                expected[0..2].reverse();
+                expected[2..4].reverse();
+            }
+            for (idx, exp_in) in expected.iter().enumerate() {
+                let want = shader_ref_pixel(*exp_in, &look);
+                let got_rgb = [rgb[idx * 3], rgb[idx * 3 + 1], rgb[idx * 3 + 2]];
+                let (y, x) = (idx / 2, idx % 2);
+                let at = y * 10 + x * 4;
+                let got_bgra = [bgra[at + 2], bgra[at + 1], bgra[at]];
+                assert_eq!(bgra[at + 3], 0x7F, "alpha preserved");
+                for c in 0..3 {
+                    assert!(
+                        got_rgb[c].abs_diff(want[c]) <= 1,
+                        "rgb mismatch look={look:?} got={got_rgb:?} want={want:?}"
+                    );
+                    assert!(
+                        got_bgra[c].abs_diff(want[c]) <= 1,
+                        "bgra mismatch look={look:?} got={got_bgra:?} want={want:?}"
+                    );
+                }
+            }
+            assert_eq!(&bgra[8..10], &[0xEE, 0xFF]);
+            assert_eq!(&bgra[18..20], &[0xEE, 0xFF]);
+        }
     }
 }

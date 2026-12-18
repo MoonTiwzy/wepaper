@@ -23,17 +23,21 @@ mod sound;
 mod text;
 mod tree;
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use wepaper_json::Value;
 
 use crate::doc::Project;
-use crate::gpu::{Blend, Mesh};
+use crate::gpu::{Blend, Mesh, Target};
 use crate::math::Mat4;
-use crate::{Fill, Viewport};
+use crate::read::Files;
+use crate::{Engine, Fill, Viewport};
 
 pub(crate) use text::system_font;
 
 use bindings::{Bindings, Change, PuppetField, SceneField, Slot};
-use shade::Shade;
+use shade::{Shade, TextureRef};
 
 /// How an image layer gets its picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,10 @@ pub(crate) struct ImageLayer {
     pub(crate) mode: ImageMode,
     /// The layer's size in scene units.
     pub(crate) size: [f32; 2],
+    /// Where the picture's centre is from the layer's origin.
+    pub(crate) center: [f32; 2],
+    /// How much of its texture the layer's picture fills (`[1.0, 1.0]` when unpadded).
+    pub(crate) extent: [f32; 2],
     pub(crate) alpha: f32,
     pub(crate) color: [f32; 3],
     pub(crate) brightness: f32,
@@ -111,12 +119,12 @@ pub(crate) struct ImageLayer {
     pub(crate) base: Shade,
     pub(crate) effects: Vec<Effect>,
     pub(crate) buffers: Vec<BufferSpec>,
-    /// Layer space, texture coordinates over the picture.
-    pub(crate) quad: Mesh,
-    /// Layer space, texture coordinates over a whole buffer.
-    pub(crate) quad_unit: Mesh,
-    /// Clip space, texture coordinates over the picture.
-    pub(crate) base_quad: Mesh,
+    /// Layer space, texture coordinates over the picture (`None` for fullscreen layers).
+    pub(crate) quad: Option<Mesh>,
+    /// Layer space, texture coordinates over a whole buffer (`None` when equal to `quad` or unused).
+    pub(crate) quad_unit: Option<Mesh>,
+    /// Clip space, texture coordinates over the picture (`None` when `engine.fullscreen` matches).
+    pub(crate) base_quad: Option<Mesh>,
     /// The layer's text, when its picture is text.
     pub(crate) text: Option<text::TextState>,
     /// The pass that puts the layer's picture into the frame with a blend mode
@@ -124,6 +132,100 @@ pub(crate) struct ImageLayer {
     pub(crate) blend_pass: Option<Shade>,
     /// The mesh and bones the picture is drawn on, when the layer is a puppet.
     pub(crate) puppet: Option<puppet::PuppetState>,
+    /// Fullscreen layer whose base pass is a plain passthrough copy of `_rt_FullFrameBuffer`.
+    pub(crate) plain_passthrough: bool,
+    /// Cached per-named-buffer last visible step index (`usize::MAX` if unused).
+    pub(crate) last_use: Vec<usize>,
+    /// Total steps across currently visible effects.
+    pub(crate) visible_steps_count: usize,
+    /// Whether any visible effect step samples `_rt_FullFrameBuffer`.
+    pub(crate) effects_want_background: bool,
+    /// Whether `last_use` / `visible_steps_count` / `effects_want_background` need recomputing.
+    pub(crate) effects_dirty: bool,
+}
+
+impl ImageLayer {
+    /// Layer-space quad over the picture (with texture extent UVs).
+    pub(crate) fn picture_quad<'a>(&'a self, fullscreen: &'a Mesh) -> &'a Mesh {
+        self.quad.as_ref().unwrap_or(fullscreen)
+    }
+
+    /// Layer-space quad over a full `[0..1]` buffer (reuses `quad` when `extent == [1, 1]`).
+    pub(crate) fn unit_quad<'a>(&'a self, fullscreen: &'a Mesh) -> &'a Mesh {
+        self.quad_unit.as_ref().or(self.quad.as_ref()).unwrap_or(fullscreen)
+    }
+
+    /// Clip-space quad over the picture (reuses `engine.fullscreen` when `extent == [1, 1]`).
+    pub(crate) fn clip_base_quad<'a>(&'a self, fullscreen: &'a Mesh) -> &'a Mesh {
+        self.base_quad.as_ref().unwrap_or(fullscreen)
+    }
+
+    /// Recomputes cached effect metadata when an effect's visibility changed.
+    pub(crate) fn refresh_effect_cache(&mut self) {
+        if !self.effects_dirty {
+            return;
+        }
+        self.effects_dirty = false;
+        self.last_use.clear();
+        self.last_use.resize(self.buffers.len(), usize::MAX);
+        let mut count = 0usize;
+        let mut wants_bg = false;
+        for effect in &self.effects {
+            if !effect.visible {
+                continue;
+            }
+            for step in &effect.steps {
+                let mut used = |slot: usize| {
+                    if let Some(last) = self.last_use.get_mut(slot) {
+                        *last = count;
+                    }
+                };
+                match step {
+                    Step::Copy { source, target } => {
+                        used(*source);
+                        used(*target);
+                    }
+                    Step::Draw { shade, target } => {
+                        wants_bg |= shade.wants_background;
+                        if let Some(slot) = *target {
+                            used(slot);
+                        }
+                        for (_, _, source) in &shade.samplers {
+                            if let TextureRef::Buffer(slot) = source {
+                                used(*slot);
+                            }
+                        }
+                    }
+                }
+                count += 1;
+            }
+        }
+        self.visible_steps_count = count;
+        self.effects_want_background = wants_bg;
+    }
+
+    /// Drops GPU textures sampled by this layer (`min_idle = None` evicts all).
+    pub(crate) fn evict_textures(&mut self, min_idle: Option<(f64, f64)>) {
+        self.base.evict_textures(min_idle);
+        for effect in &self.effects {
+            for shade in effect.passes() {
+                shade.evict_textures(min_idle);
+            }
+        }
+        if let Some(blend) = &self.blend_pass {
+            blend.evict_textures(min_idle);
+        }
+        if let Some(puppet) = &self.puppet {
+            for shade in puppet.passes() {
+                shade.evict_textures(min_idle);
+            }
+        }
+        if min_idle.is_none()
+            && let Some(text) = &mut self.text
+        {
+            text.evict();
+        }
+    }
 }
 
 /// What a layer is.
@@ -160,6 +262,10 @@ pub(crate) struct Layer {
     /// Not shown, but a layer that is reads its picture: it is drawn, into that
     /// picture only. Scenes build a globe out of a map, its clouds and a mask this way.
     pub(crate) read: bool,
+    /// Another layer samples this layer's finished picture (`_rt_imageLayerComposite_<id>`).
+    pub(crate) provides: bool,
+    /// A pass of this layer reflects the scene behind it (`_rt_MipMappedFrameBuffer`).
+    pub(crate) reflects: bool,
     pub(crate) kind: LayerKind,
 }
 
@@ -237,10 +343,46 @@ pub struct PropertyValue {
     pub value: Value,
 }
 
+/// What wakes a wallpaper to draw again.
+///
+/// When every flag is false and `next_wake` is `None`, the wallpaper is static and
+/// needs no redraws until input, an edit, or a property change arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneActivity {
+    /// Needs continuous frames (time-driven shaders, spritesheets, running animations,
+    /// active skeletons, live particles, camera shake, script `update()`, active audio,
+    /// or easing parallax).
+    pub continuous: bool,
+    /// Responds to pointer movement or clicks.
+    pub pointer: bool,
+    /// Reads time of day (`g_Daytime`).
+    pub daytime: bool,
+    /// Plays video (scene video textures or a video wallpaper).
+    pub video: bool,
+    /// Follows the system media player.
+    pub media: bool,
+    /// Earliest scheduled script timer wake-up, in the scene's clock (`input.time` seconds).
+    pub next_wake: Option<f64>,
+}
+
+impl SceneActivity {
+    /// Whether nothing wakes this wallpaper on its own timer or video stream.
+    pub fn is_idle(&self) -> bool {
+        !self.continuous && !self.video && !self.daytime && self.next_wake.is_none()
+    }
+}
+
 /// One playing copy of a scene.
 pub struct SceneInstance {
     project: Project,
+    /// Layered filesystem kept alive for lazy texture uploads and static font reloads.
+    files: Rc<Files>,
     layers: Vec<Layer>,
+    /// Fast `O(1)` lookup by layer name (first layer with that name).
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    layers_by_name: HashMap<String, usize>,
+    /// Fast `O(1)` lookup by layer id.
+    layers_by_id: HashMap<i64, usize>,
     /// The order layers are drawn in: the scene's own, until a script sorts them.
     order: Vec<usize>,
     bindings: Bindings,
@@ -265,22 +407,24 @@ pub struct SceneInstance {
     hdr: bool,
     /// The bloom of such a scene, in place of the other.
     hdr_bloom: Option<hdr::HdrBloom>,
-    /// The ids of layers whose finished picture another layer reads.
-    provides: std::collections::HashSet<i64>,
     /// Who reads whose picture: the reading layer, then the layer read, as indices.
     reads: Vec<(usize, usize)>,
-    /// The ids of layers with a pass that reflects the scene behind it.
-    reflects: std::collections::HashSet<i64>,
+    /// Whether any layer in the scene reflects the scene behind it.
+    any_reflects: bool,
     /// The videos the scene's layers show, held for as long as it plays.
     videos: Vec<crate::video::VideoHold>,
     /// The camera follows the pointer, shifting layers by their depth.
     parallax: Parallax,
     /// The pointer as the parallax sees it: eased towards where it really is.
     eased_pointer: [f32; 2],
+    /// The raw pointer passed to the last `step`.
+    last_pointer: [f32; 2],
     /// The camera shakes.
     shake: Shake,
     /// The time of the last frame, for what eases over time.
     last_time: f64,
+    /// Last scene time when idle hidden textures were swept.
+    last_evict_check: f64,
     /// A shader of the scene reads the audio spectrum.
     wants_audio: bool,
     paused: bool,
@@ -299,6 +443,15 @@ pub struct SceneInstance {
     /// The light that reaches what faces up, and what faces down.
     ambient: [f32; 3],
     skylight: [f32; 3],
+    /// Whether layer transforms/visibility need recomputing.
+    transforms_dirty: bool,
+    /// Intermediate effect target resolution scale (`1.0` on GPU, lower on software GL).
+    effect_scale: f32,
+    /// Reusable per-frame scratch buffers (zero steady-state heap allocations).
+    scratch_passed: Vec<(usize, String, f32)>,
+    scratch_changes: Vec<Change>,
+    scratch_pictures: Vec<(i64, Target, [f32; 2], usize)>,
+    scratch_named: Vec<Option<Target>>,
 }
 
 impl SceneInstance {
@@ -353,7 +506,8 @@ impl SceneInstance {
         match change {
             Change::Floats(Slot::Value(index), floats) => {
                 if let Some(value) = self.bindings.values.get_mut(index) {
-                    *value = floats;
+                    value.clear();
+                    value.extend_from_slice(&floats);
                 }
             }
             Change::Floats(slot, floats) => {
@@ -376,9 +530,24 @@ impl SceneInstance {
                         SceneField::Skylight => self.skylight = three,
                         SceneField::Bloom | SceneField::Parallax | SceneField::Shake => {}
                     },
-                    Slot::LayerOrigin(layer) => self.layers[layer].origin = three,
-                    Slot::LayerScale(layer) => self.layers[layer].scale = three,
-                    Slot::LayerAngles(layer) => self.layers[layer].angles = three,
+                    Slot::LayerOrigin(layer) => {
+                        if self.layers[layer].origin != three {
+                            self.layers[layer].origin = three;
+                            self.transforms_dirty = true;
+                        }
+                    }
+                    Slot::LayerScale(layer) => {
+                        if self.layers[layer].scale != three {
+                            self.layers[layer].scale = three;
+                            self.transforms_dirty = true;
+                        }
+                    }
+                    Slot::LayerAngles(layer) => {
+                        if self.layers[layer].angles != three {
+                            self.layers[layer].angles = three;
+                            self.transforms_dirty = true;
+                        }
+                    }
                     Slot::LayerAlpha(layer) => {
                         if let LayerKind::Image(image) = &mut self.layers[layer].kind {
                             image.alpha = three[0];
@@ -406,7 +575,12 @@ impl SceneInstance {
                     _ => {}
                 }
             }
-            Change::Flag(Slot::LayerVisible(layer), on) => self.layers[layer].visible = on,
+            Change::Flag(Slot::LayerVisible(layer), on) => {
+                if self.layers[layer].visible != on {
+                    self.layers[layer].visible = on;
+                    self.transforms_dirty = true;
+                }
+            }
             Change::Flag(Slot::Scene(field), on) => match field {
                 SceneField::Bloom => {
                     if let Some(bloom) = &mut self.bloom {
@@ -428,8 +602,10 @@ impl SceneInstance {
             Change::Flag(Slot::EffectVisible(layer, effect), on) => {
                 if let LayerKind::Image(image) = &mut self.layers[layer].kind
                     && let Some(effect) = image.effects.get_mut(effect)
+                    && effect.visible != on
                 {
                     effect.visible = on;
+                    image.effects_dirty = true;
                 }
             }
             Change::Text(Slot::LayerText(layer), new) => {
@@ -438,6 +614,7 @@ impl SceneInstance {
                     && text.text != new
                 {
                     text.text = new;
+                    text.static_text = false;
                     text.dirty = true;
                 }
             }
@@ -461,6 +638,10 @@ impl SceneInstance {
             if let LayerKind::Sound(sound) = &mut layer.kind {
                 sound.hold(paused);
             }
+        }
+        #[cfg(feature = "script")]
+        if paused && let Some(scripts) = &self.scripts {
+            scripts.run_gc();
         }
     }
 
@@ -509,5 +690,136 @@ impl SceneInstance {
     /// Changes which part of the scene the output shows.
     pub fn set_frame(&mut self, frame: crate::Frame) {
         self.frame = frame;
+    }
+
+    /// Sets the resolution scale for intermediate effect buffers (`0.25..=1.0`).
+    pub fn set_effect_scale(&mut self, scale: f32) {
+        self.effect_scale = scale.clamp(0.25, 1.0);
+    }
+
+    /// Evicts GPU textures of hidden layers unused for more than 30 seconds.
+    pub fn evict_hidden_textures(&mut self, now: f64) {
+        const IDLE_EVICT_SECONDS: f64 = 30.0;
+        for layer in &mut self.layers {
+            if layer.shown || layer.read {
+                continue;
+            }
+            evict_layer_textures(&mut layer.kind, Some((now, IDLE_EVICT_SECONDS)));
+        }
+    }
+
+    /// Evicts all GPU texture handles held by this scene (used on Tier-3 deep pause);
+    /// textures re-upload transparently on the next visible draw.
+    pub fn evict_all_textures(&mut self) {
+        for layer in &mut self.layers {
+            evict_layer_textures(&mut layer.kind, None);
+        }
+    }
+
+    /// Reports what keeps this scene active so the daemon can sleep at 0 FPS when idle.
+    pub fn activity(&self, engine: &Engine) -> SceneActivity {
+        let mut out = SceneActivity {
+            continuous: self.bindings.has_active_animations()
+                || (self.shake.enabled && self.shake.amplitude != 0.0 && self.shake.speed != 0.0)
+                || (self.parallax.enabled
+                    && self.parallax.delay > 0.0
+                    && ((self.eased_pointer[0] - self.last_pointer[0]).abs() > 1e-4
+                        || (self.eased_pointer[1] - self.last_pointer[1]).abs() > 1e-4))
+                || (self.wants_audio() && engine.listening() && !engine.listener.spectrum().is_silent()),
+            pointer: self.parallax.enabled
+                && self.parallax.amount != 0.0
+                && self.parallax.mouse_influence != 0.0,
+            daytime: false,
+            video: false,
+            media: self.wants_media(),
+            next_wake: None,
+        };
+        let note_shade = |out: &mut SceneActivity, shade: &Shade| {
+            out.continuous |= shade.uses_time || shade.has_spritesheet;
+            out.pointer |= shade.uses_pointer;
+            out.daytime |= shade.uses_daytime;
+            out.video |= shade.has_video;
+        };
+        for layer in &self.layers {
+            if !layer.shown && !layer.read {
+                continue;
+            }
+            match &layer.kind {
+                LayerKind::Image(image) => {
+                    note_shade(&mut out, &image.base);
+                    for effect in &image.effects {
+                        if !effect.visible {
+                            continue;
+                        }
+                        for shade in effect.passes() {
+                            note_shade(&mut out, shade);
+                        }
+                    }
+                    if let Some(blend) = &image.blend_pass {
+                        note_shade(&mut out, blend);
+                    }
+                    if let Some(puppet) = &image.puppet {
+                        for shade in puppet.passes() {
+                            note_shade(&mut out, shade);
+                        }
+                        out.continuous |= puppet.skeleton.is_animating(&puppet.shared.puppet);
+                    }
+                }
+                LayerKind::Particles(particles) if layer.shown => {
+                    out.continuous |= particles.is_active();
+                    out.pointer |= particles.uses_pointer();
+                    for part in &particles.parts {
+                        note_shade(&mut out, &part.shade);
+                    }
+                }
+                LayerKind::Model(model) => {
+                    out.continuous |= model.skeleton.is_animating(&model.shared.model);
+                    for shade in model.passes() {
+                        note_shade(&mut out, shade);
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(feature = "script")]
+        if let Some(scripts) = &self.scripts {
+            out.continuous |= scripts.has_updaters();
+            out.pointer |= scripts.watches_pointer();
+            out.next_wake = scripts.next_wake(self.last_time);
+        }
+        out
+    }
+}
+
+fn evict_layer_textures(kind: &mut LayerKind, min_idle: Option<(f64, f64)>) {
+    match kind {
+        LayerKind::Image(image) => image.evict_textures(min_idle),
+        LayerKind::Particles(particles) => {
+            for part in &particles.parts {
+                part.shade.evict_textures(min_idle);
+            }
+        }
+        LayerKind::Model(model) => {
+            for shade in model.passes() {
+                shade.evict_textures(min_idle);
+            }
+        }
+        LayerKind::Sound(_) | LayerKind::Group => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_activity_idle_tracks_continuous_video_daytime_and_timers() {
+        let idle = SceneActivity::default();
+        assert!(idle.is_idle());
+        assert!(SceneActivity { pointer: true, media: true, ..SceneActivity::default() }.is_idle());
+        assert!(!SceneActivity { continuous: true, ..SceneActivity::default() }.is_idle());
+        assert!(!SceneActivity { video: true, ..SceneActivity::default() }.is_idle());
+        assert!(!SceneActivity { daytime: true, ..SceneActivity::default() }.is_idle());
+        assert!(!SceneActivity { next_wake: Some(1.0), ..SceneActivity::default() }.is_idle());
     }
 }

@@ -23,6 +23,11 @@ pub struct Sound {
 /// The options of a player that only plays sound.
 const SETTINGS: &[(&CStr, &CStr)] = &[
     (c"vid", c"no"),
+    (c"vo", c"null"),
+    (c"sid", c"no"),
+    (c"osc", c"no"),
+    (c"osd-level", c"0"),
+    (c"input-default-bindings", c"no"),
     (c"terminal", c"no"),
     (c"msg-level", c"all=no"),
     (c"config", c"no"),
@@ -38,7 +43,11 @@ const SETTINGS: &[(&CStr, &CStr)] = &[
     (c"load-commands", c"no"),
     (c"load-context-menu", c"no"),
     (c"audio-client-name", c"wepaper"),
+    (c"audio-buffer", c"0.1"),
     (c"cache", c"no"),
+    (c"demuxer-max-bytes", c"1MiB"),
+    (c"demuxer-max-back-bytes", c"0"),
+    (c"demuxer-readahead-secs", c"0"),
 ];
 
 fn text(path: &Path) -> Option<CString> {

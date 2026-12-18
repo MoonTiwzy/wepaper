@@ -1,7 +1,31 @@
 //! The audio spectrum shaders and scripts read.
 
+use std::sync::OnceLock;
+
 use super::capture::{Capture, WINDOW};
 use super::fft;
+
+fn hann_window() -> &'static [f32; WINDOW] {
+    static HANN: OnceLock<[f32; WINDOW]> = OnceLock::new();
+    HANN.get_or_init(|| {
+        std::array::from_fn(|i| {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (WINDOW - 1) as f32).cos()
+        })
+    })
+}
+
+fn band_edges() -> &'static [(usize, usize); 64] {
+    static EDGES: OnceLock<[(usize, usize); 64]> = OnceLock::new();
+    EDGES.get_or_init(|| {
+        // Bands are spread evenly in pitch, from about 40 Hz to about 16 kHz.
+        let edge = |b: usize| (1.0 * (372.0f32 / 1.0).powf(b as f32 / 64.0)).round() as usize;
+        std::array::from_fn(|band| {
+            let from = edge(band).max(1);
+            let to = edge(band + 1).max(edge(band) + 1).min(WINDOW / 2);
+            (from, to)
+        })
+    })
+}
 
 /// The loudness of the sound by frequency, for each ear, at three resolutions.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,19 +66,17 @@ impl Spectrum {
             return;
         }
         let newest = &samples[(frames - WINDOW) * 2..];
+        let hann = hann_window();
+        let edges = band_edges();
         for (channel, bands) in [&mut self.left, &mut self.right].into_iter().enumerate() {
             let mut re = [0.0f32; WINDOW];
             let mut im = [0.0f32; WINDOW];
-            for (i, value) in re.iter_mut().enumerate() {
+            for (i, (value, &window)) in re.iter_mut().zip(hann).enumerate() {
                 // A Hann window, so the edges of the block do not ring.
-                let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (WINDOW - 1) as f32).cos();
                 *value = newest[i * 2 + channel] * window;
             }
             fft::transform(&mut re, &mut im);
-            for (band, level) in bands.iter_mut().enumerate() {
-                // Bands are spread evenly in pitch, from about 40 Hz to about 16 kHz.
-                let edge = |b: usize| (1.0 * (372.0f32 / 1.0).powf(b as f32 / 64.0)).round() as usize;
-                let (from, to) = (edge(band).max(1), edge(band + 1).max(edge(band) + 1).min(WINDOW / 2));
+            for (level, &(from, to)) in bands.iter_mut().zip(edges) {
                 let power: f32 = (from..to).map(|bin| re[bin] * re[bin] + im[bin] * im[bin]).sum::<f32>()
                     / (to - from).max(1) as f32;
                 // Scaled so that music at a normal level fills most of 0..1.

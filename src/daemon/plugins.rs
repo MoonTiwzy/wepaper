@@ -305,10 +305,100 @@ impl Drop for Renderer {
 /// The descriptor a renderer plugin finds a device's frames pipe at.
 pub const FRAMES_FD: i32 = 3;
 
+/// Renderer mode propagated to renderer plugins so they stay off the GPU in CPU mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderEnv {
+    /// True when the daemon runs in Zero-VRAM CPU mode.
+    pub cpu: bool,
+    /// Configured CPU worker thread cap (`0` = auto).
+    pub cpu_threads: u32,
+}
+
+/// Resolves the worker thread cap for CPU rendering (`0` = auto).
+pub fn effective_cpu_threads(configured: u32) -> u32 {
+    if configured > 0 {
+        return configured.clamp(1, 16);
+    }
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) as u32;
+    (cores / 4).clamp(2, 4)
+}
+
+/// Finds Mesa's GLVND EGL vendor JSON so software-rendered plugins never open a hardware ICD.
+pub fn mesa_egl_vendor_json() -> Option<PathBuf> {
+    for dir in [
+        "/usr/share/glvnd/egl_vendor.d",
+        "/etc/glvnd/egl_vendor.d",
+        "/run/opengl-driver/share/glvnd/egl_vendor.d",
+    ] {
+        let preferred = Path::new(dir).join("50_mesa.json");
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.contains("mesa") && name.ends_with(".json"))
+                })
+                .collect();
+            found.sort();
+            if let Some(path) = found.into_iter().next() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Environment variables propagated to renderer plugins for `env`.
+pub fn render_env_vars(env: RenderEnv) -> Vec<(&'static str, String)> {
+    let mut vars = vec![("WEPAPER_RENDERER", if env.cpu { "cpu" } else { "gpu" }.to_owned())];
+    if env.cpu_threads > 0 {
+        vars.push(("WEPAPER_CPU_THREADS", env.cpu_threads.to_string()));
+    }
+    if !env.cpu {
+        return vars;
+    }
+    let threads = effective_cpu_threads(env.cpu_threads).to_string();
+    if env.cpu_threads == 0 {
+        vars.push(("WEPAPER_CPU_THREADS", threads.clone()));
+    }
+    vars.extend([
+        // GTK4 UI process: software Cairo surface, never probe Vulkan/GL/dmabuf.
+        ("GSK_RENDERER", "cairo".to_owned()),
+        ("GDK_DISABLE", "gl,vulkan,dmabuf".to_owned()),
+        // WebKitGTK WebProcess + GStreamer: CPU Skia and SHM backing store only.
+        ("WEBKIT_DISABLE_DMABUF_RENDERER", "1".to_owned()),
+        ("WEBKIT_DISABLE_DMABUF_ATLAS", "1".to_owned()),
+        ("WEBKIT_DISABLE_COMPOSITING_MODE", "1".to_owned()),
+        ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1".to_owned()),
+        ("WEBKIT_SKIA_CPU_PAINTING_THREADS", threads.clone()),
+        ("WEBKIT_GST_DISABLE_GL_SINK", "1".to_owned()),
+        ("WEBKIT_GST_DMABUF_SINK_DISABLED", "1".to_owned()),
+        // EGL/Mesa/Vulkan fence if WebGL or media probes GL or Vulkan.
+        ("LIBGL_ALWAYS_SOFTWARE", "1".to_owned()),
+        ("GALLIUM_DRIVER", "llvmpipe".to_owned()),
+        ("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe".to_owned()),
+        ("LP_NUM_THREADS", threads),
+        ("VK_DRIVER_FILES", "/dev/null".to_owned()),
+        ("VK_ICD_FILENAMES", "/dev/null".to_owned()),
+    ]);
+    if let Some(mesa) = mesa_egl_vendor_json() {
+        vars.push(("__EGL_VENDOR_LIBRARY_FILENAMES", mesa.to_string_lossy().into_owned()));
+    }
+    vars
+}
+
 /// The plugins and what of them runs.
 pub struct Plugins {
     pub manifests: Vec<Manifest>,
     socket: PathBuf,
+    render_env: RenderEnv,
     services: BTreeMap<String, Running>,
     /// Hooks that were started and have not been waited for yet.
     hooks: Vec<Child>,
@@ -316,7 +406,18 @@ pub struct Plugins {
 
 impl Plugins {
     pub fn new(manifests: Vec<Manifest>, socket: PathBuf) -> Self {
-        Self { manifests, socket, services: BTreeMap::new(), hooks: Vec::new() }
+        Self {
+            manifests,
+            socket,
+            render_env: RenderEnv::default(),
+            services: BTreeMap::new(),
+            hooks: Vec::new(),
+        }
+    }
+
+    /// Sets the renderer mode and CPU thread cap passed to spawned renderer plugins.
+    pub fn set_render_env(&mut self, env: RenderEnv) {
+        self.render_env = env;
     }
 
     /// The renderer plugin that draws wallpapers of `kind`.
@@ -428,6 +529,7 @@ impl Plugins {
             .args(words)
             .current_dir(&manifest.dir)
             .env("WEPAPER_SOCKET", &self.socket)
+            .envs(render_env_vars(self.render_env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if let Some(frames) = &frames {
@@ -629,5 +731,28 @@ mod tests {
         );
         plugins.upkeep();
         assert!(!plugins.running("service"));
+    }
+
+    #[test]
+    fn cpu_render_env_isolates_gtk_webkit_and_gl() {
+        let gpu = render_env_vars(RenderEnv { cpu: false, cpu_threads: 0 });
+        assert_eq!(gpu, [("WEPAPER_RENDERER", "gpu".to_owned())]);
+
+        let cpu = render_env_vars(RenderEnv { cpu: true, cpu_threads: 3 });
+        let get = |key: &str| cpu.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("WEPAPER_RENDERER"), Some("cpu"));
+        assert_eq!(get("WEPAPER_CPU_THREADS"), Some("3"));
+        assert_eq!(get("GSK_RENDERER"), Some("cairo"));
+        assert_eq!(get("GDK_DISABLE"), Some("gl,vulkan,dmabuf"));
+        assert_eq!(get("WEBKIT_DISABLE_DMABUF_RENDERER"), Some("1"));
+        assert_eq!(get("WEBKIT_DISABLE_DMABUF_ATLAS"), Some("1"));
+        assert_eq!(get("WEBKIT_DISABLE_COMPOSITING_MODE"), Some("1"));
+        assert_eq!(get("WEBKIT_SKIA_ENABLE_CPU_RENDERING"), Some("1"));
+        assert_eq!(get("WEBKIT_SKIA_CPU_PAINTING_THREADS"), Some("3"));
+        assert_eq!(get("LIBGL_ALWAYS_SOFTWARE"), Some("1"));
+        assert_eq!(get("GALLIUM_DRIVER"), Some("llvmpipe"));
+        assert_eq!(get("LP_NUM_THREADS"), Some("3"));
+        assert_eq!(get("VK_DRIVER_FILES"), Some("/dev/null"));
+        assert_eq!(get("VK_ICD_FILENAMES"), Some("/dev/null"));
     }
 }

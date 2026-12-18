@@ -5,50 +5,106 @@
 /// Value noise on the unit lattice: one hash per corner gives all three components,
 /// so a sample costs eight hashes instead of twenty-four.
 pub(crate) fn vector(point: [f32; 3]) -> [f32; 3] {
-    let cell = point.map(floor);
+    let (weights, bits) = sample_corners(point);
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut sz = 0.0f32;
+    for i in 0..8 {
+        let w = weights[i];
+        let b = bits[i];
+        sx += w * (b & 0x3ff) as f32;
+        sy += w * ((b >> 10) & 0x3ff) as f32;
+        sz += w * ((b >> 20) & 0x3ff) as f32;
+    }
+    const SCALE: f32 = 2.0 / 1023.0;
+    [
+        (sx * SCALE - 1.0).clamp(-1.0, 1.0),
+        (sy * SCALE - 1.0).clamp(-1.0, 1.0),
+        (sz * SCALE - 1.0).clamp(-1.0, 1.0),
+    ]
+}
+
+/// First two components of [`vector`] for 2D turbulence (`mask.z == 0`).
+pub(crate) fn vector2(point: [f32; 3]) -> [f32; 2] {
+    let (weights, bits) = sample_corners(point);
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    for i in 0..8 {
+        let w = weights[i];
+        let b = bits[i];
+        sx += w * (b & 0x3ff) as f32;
+        sy += w * ((b >> 10) & 0x3ff) as f32;
+    }
+    const SCALE: f32 = 2.0 / 1023.0;
+    [(sx * SCALE - 1.0).clamp(-1.0, 1.0), (sy * SCALE - 1.0).clamp(-1.0, 1.0)]
+}
+
+#[inline(always)]
+fn sample_corners(point: [f32; 3]) -> ([f32; 8], [u32; 8]) {
+    let x0 = floor(point[0]);
+    let y0 = floor(point[1]);
+    let z0 = floor(point[2]);
+    let x1 = x0.wrapping_add(1);
+    let y1 = y0.wrapping_add(1);
+    let z1 = z0.wrapping_add(1);
     // Far from the origin the cell saturates and the fraction is no fraction any more;
     // clamped, the field is merely flat there.
-    let blend = [0, 1, 2].map(|axis| fade((point[axis] - cell[axis] as f32).clamp(0.0, 1.0)));
-    let [x, y, z] = cell;
-    let mut out = [0.0f32; 3];
-    for corner in 0..8u32 {
-        let (dx, dy, dz) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
-        let weight = pick(blend[0], dx) * pick(blend[1], dy) * pick(blend[2], dz);
-        let bits = lattice(x.wrapping_add(dx as i32), y.wrapping_add(dy as i32), z.wrapping_add(dz as i32));
-        out[0] += weight * component(bits);
-        out[1] += weight * component(bits >> 10);
-        out[2] += weight * component(bits >> 20);
-    }
-    out
+    let bx1 = fade((point[0] - x0 as f32).clamp(0.0, 1.0));
+    let by1 = fade((point[1] - y0 as f32).clamp(0.0, 1.0));
+    let bz1 = fade((point[2] - z0 as f32).clamp(0.0, 1.0));
+    let bx0 = 1.0 - bx1;
+    let by0 = 1.0 - by1;
+    let bz0 = 1.0 - bz1;
+
+    let w00 = bx0 * by0;
+    let w10 = bx1 * by0;
+    let w01 = bx0 * by1;
+    let w11 = bx1 * by1;
+
+    let weights = [w00 * bz0, w10 * bz0, w01 * bz0, w11 * bz0, w00 * bz1, w10 * bz1, w01 * bz1, w11 * bz1];
+
+    let hx0 = (x0 as u32).wrapping_mul(0x8da6_b343);
+    let hx1 = (x1 as u32).wrapping_mul(0x8da6_b343);
+    let hy0 = (y0 as u32).wrapping_mul(0xd816_3841);
+    let hy1 = (y1 as u32).wrapping_mul(0xd816_3841);
+    let hz0 = (z0 as u32).wrapping_mul(0xcb1a_b31f);
+    let hz1 = (z1 as u32).wrapping_mul(0xcb1a_b31f);
+
+    let yz00 = hy0 ^ hz0;
+    let yz10 = hy1 ^ hz0;
+    let yz01 = hy0 ^ hz1;
+    let yz11 = hy1 ^ hz1;
+
+    let bits = [
+        mix_hash(hx0 ^ yz00),
+        mix_hash(hx1 ^ yz00),
+        mix_hash(hx0 ^ yz10),
+        mix_hash(hx1 ^ yz10),
+        mix_hash(hx0 ^ yz01),
+        mix_hash(hx1 ^ yz01),
+        mix_hash(hx0 ^ yz11),
+        mix_hash(hx1 ^ yz11),
+    ];
+    (weights, bits)
 }
 
 /// The whole number at or below `x`. `f32::floor` is a library call on the baseline
 /// x86-64 target, and this runs several times per particle per frame.
+#[inline(always)]
 fn floor(x: f32) -> i32 {
     let whole = x as i32;
     whole.wrapping_sub(i32::from(whole as f32 > x))
 }
 
-/// The weight of the near (`side` 0) or far (`side` 1) corner along one axis.
-fn pick(blend: f32, side: u32) -> f32 {
-    if side == 0 { 1.0 - blend } else { blend }
-}
-
 /// Smoothstep, so the field has no creases at cell borders.
+#[inline(always)]
 fn fade(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Ten bits as a number in `[-1, 1]`.
-fn component(bits: u32) -> f32 {
-    (bits & 0x3ff) as f32 * (2.0 / 1023.0) - 1.0
-}
-
-/// The random bits of a lattice point.
-fn lattice(x: i32, y: i32, z: i32) -> u32 {
-    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
-        ^ (y as u32).wrapping_mul(0xd816_3841)
-        ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+/// Finalizes a lattice coordinate hash.
+#[inline(always)]
+fn mix_hash(mut h: u32) -> u32 {
     h ^= h >> 15;
     h = h.wrapping_mul(0x2c1b_3c6d);
     h ^= h >> 12;
@@ -95,6 +151,12 @@ mod tests {
         }
         assert!(low < -0.5 && high > 0.5);
         assert!(vector([f32::MAX, -f32::MAX, 1e30]).iter().all(|v| v.is_finite()));
+        for step in 0..100 {
+            let p = [step as f32 * 0.13 - 4.0, step as f32 * 0.07, step as f32 * 0.05];
+            let v3 = vector(p);
+            let v2 = vector2(p);
+            assert_eq!([v3[0], v3[1]], v2);
+        }
     }
 
     #[test]

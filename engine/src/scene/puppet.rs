@@ -20,15 +20,15 @@ use super::skeleton::Skeleton;
 /// What an image layer has when it is a puppet.
 ///
 /// Effects work on the flat picture, as they were painted for it; the mesh bends
-/// what comes out of them. So a puppet has two passes of its own, both the layer's
-/// material with the bones switched on: one that draws the picture straight from
-/// its texture (a layer without effects), one that draws the layer's finished buffer.
+/// what comes out of them. A layer without effects compiles only `direct` (drawing
+/// straight from its texture); one with effects compiles only `warp` (drawing its
+/// finished buffer).
 pub(crate) struct PuppetState {
     pub(crate) shared: Rc<SharedPuppet>,
-    /// The picture from its texture, on the mesh.
-    pub(crate) direct: Shade,
-    /// The layer's finished buffer, on the mesh.
-    pub(crate) warp: Shade,
+    /// The picture from its texture, on the mesh (layers without effects).
+    pub(crate) direct: Option<Shade>,
+    /// The layer's finished buffer, on the mesh (layers with effects or a blend pass).
+    pub(crate) warp: Option<Shade>,
     pub(crate) skeleton: Skeleton,
     /// Where the mesh's centre is from the layer's origin.
     pub(crate) offset: [f32; 2],
@@ -37,26 +37,24 @@ pub(crate) struct PuppetState {
 impl PuppetState {
     /// The state of a layer warped with `shared`, playing `specs`, drawn with the
     /// material pass `pass`. `index` is the layer's place in the scene, for what
-    /// drives its animation layers.
+    /// drives its animation layers. `use_warp` picks `warp` over `direct`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: &mut Engine,
-        files: &Files,
+        files: &Rc<Files>,
         bindings: &mut Bindings,
         shared: Rc<SharedPuppet>,
         specs: Vec<LayerSpec>,
         pass: &MaterialPass,
         index: usize,
+        use_warp: bool,
+        lazy: bool,
     ) -> Result<Self, String> {
         let puppet = &shared.puppet;
         let mut skeleton = Skeleton::new(bindings, puppet);
         let mut combos = pass.combos.clone();
         let slots = skeleton.inputs(puppet, &mut combos);
         let from_texture = super::build::choices(&pass.textures);
-        let mut from_buffer = from_texture.clone();
-        match from_buffer.first_mut() {
-            Some(first) => *first = TextureChoice::Previous,
-            None => from_buffer.push(TextureChoice::Previous),
-        }
         let constants = super::build::constants(pass);
         let mut compile = |textures: &[TextureChoice]| {
             Shade::compile(
@@ -69,14 +67,28 @@ impl PuppetState {
                     constants: &constants,
                     buffers: &[],
                     slots: &slots,
+                    lazy,
                 },
                 bindings,
             )
         };
-        let direct = compile(&from_texture)?;
-        let warp = compile(&from_buffer)?;
+        let (direct, warp) = if use_warp {
+            let mut from_buffer = from_texture;
+            match from_buffer.first_mut() {
+                Some(first) => *first = TextureChoice::Previous,
+                None => from_buffer.push(TextureChoice::Previous),
+            }
+            (None, Some(compile(&from_buffer)?))
+        } else {
+            (Some(compile(&from_texture)?), None)
+        };
         skeleton.play(bindings, specs, index);
         Ok(Self { shared, direct, warp, skeleton, offset: [0.0, 0.0] })
+    }
+
+    /// The compiled pass(es) of this puppet.
+    pub(crate) fn passes(&self) -> impl Iterator<Item = &Shade> {
+        self.direct.iter().chain(self.warp.iter())
     }
 
     /// Plays the animation layers on by `seconds` and writes this frame's bones.

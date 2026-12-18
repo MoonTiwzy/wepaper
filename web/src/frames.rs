@@ -19,8 +19,10 @@
 //! The main loop never waits for whoever reads the frames. A thread holds the one
 //! frame not yet written; a reader slower than the frame rate gets the newest.
 
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::fd::FromRawFd;
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -36,6 +38,8 @@ use wepaper_ipc::{Cut, Fit, Framing};
 const STAGE_MAX: (u32, u32) = (1920, 1080);
 /// The widest the stage is written for a snapshot.
 pub const STAGE_FILE_WIDTH: u32 = 960;
+/// Smallest short-side pixel count when downscaling the hidden stage.
+const STAGE_MIN_SHORT_SIDE: f64 = 128.0;
 
 /// The page's size for a monitor of `monitor` logical pixels: its shape, at most
 /// [`STAGE_MAX`].
@@ -49,14 +53,17 @@ pub fn stage_of(monitor: (u32, u32)) -> (u32, u32) {
 }
 
 /// How finely the page is drawn for a device: as many of the stage's pixels as the
-/// device takes (its fill's scale times the zoom), to the next eighth, at least half
-/// (the page for a snapshot is cut from it) and at most all of them.
-pub fn render_scale(stage: (u32, u32), device: (u32, u32), fit: Fit, zoom: f32) -> f64 {
+/// device takes (its fill's scale times the zoom), rounded up to the next eighth.
+/// Floors at `0.5` while a stage snapshot is active, or `0.25` (at least 128px on
+/// the short side) during ordinary device playback.
+pub fn render_scale(stage: (u32, u32), device: (u32, u32), fit: Fit, zoom: f32, snapshot: bool) -> f64 {
     let across = f64::from(device.0) / f64::from(stage.0.max(1));
     let down = f64::from(device.1) / f64::from(stage.1.max(1));
     let fill = if fit == Fit::Contain { across.min(down) } else { across.max(down) };
     let need = fill * f64::from(zoom.max(0.0));
-    ((need * 8.0).ceil() / 8.0).clamp(0.5, 1.0)
+    let short_floor = (STAGE_MIN_SHORT_SIDE / f64::from(stage.0.min(stage.1).max(1))).min(1.0);
+    let floor = if snapshot { 0.5 } else { 0.25_f64.max(short_floor) };
+    ((need * 8.0).ceil() / 8.0).clamp(floor, 1.0)
 }
 
 /// The page of a device, laid out at the stage's size and drawn at the scale the
@@ -66,7 +73,10 @@ pub struct Stage {
     device: (u32, u32),
     /// The monitor's scale: the page's pixels are its logical size times this.
     monitor_scale: f64,
-    scale: std::cell::Cell<f64>,
+    scale: Cell<f64>,
+    last_fit: Cell<Fit>,
+    last_zoom: Cell<f32>,
+    snapshot: Cell<bool>,
     window: gtk::Window,
     page: WebView,
 }
@@ -81,7 +91,10 @@ impl Stage {
             size,
             device,
             monitor_scale: f64::from(monitor.scale_factor().max(1)),
-            scale: std::cell::Cell::new(0.0),
+            scale: Cell::new(0.0),
+            last_fit: Cell::new(Fit::Cover),
+            last_zoom: Cell::new(1.0),
+            snapshot: Cell::new(false),
             window,
             page: page.clone(),
         };
@@ -95,7 +108,26 @@ impl Stage {
 
     /// The device's fill and zoom changed: the page is drawn as finely as they need.
     pub fn frame(&self, fit: Fit, zoom: f32) {
-        let scale = render_scale(self.size, self.device, fit, zoom);
+        self.last_fit.set(fit);
+        self.last_zoom.set(zoom);
+        self.apply_scale();
+    }
+
+    /// Whether a stage snapshot file is currently being requested for the editor.
+    pub fn set_snapshot_active(&self, active: bool) {
+        if self.snapshot.replace(active) != active {
+            self.apply_scale();
+        }
+    }
+
+    fn apply_scale(&self) {
+        let scale = render_scale(
+            self.size,
+            self.device,
+            self.last_fit.get(),
+            self.last_zoom.get(),
+            self.snapshot.get(),
+        );
         if self.scale.replace(scale) == scale {
             return;
         }
@@ -115,9 +147,6 @@ pub struct Look {
     pub fit: Fit,
     pub framing: Framing,
     pub stage: Option<String>,
-    /// Something changed that a paused page has to show once: a new framing, or a
-    /// snapshot asked for.
-    pub once: bool,
 }
 
 /// Where the frames go and how large they are.
@@ -177,24 +206,23 @@ struct Shot {
     stage: Option<String>,
 }
 
-/// The device's frame cut from the page: RGB at `device`.
-fn device_frame(shot: &Shot, device: (u32, u32)) -> Vec<u8> {
-    let cut = Cut::new(shot.size, device, shot.fit, shot.framing).apply(&shot.bgra);
-    cut.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect()
+/// Cuts the device's RGB frame from `shot` into `out`, reusing its allocation.
+fn device_frame_into(shot: &Shot, device: (u32, u32), out: &mut Vec<u8>) {
+    Cut::new(shot.size, device, shot.fit, shot.framing).apply_bgra_to_rgb(&shot.bgra, out);
 }
 
-/// The page for a snapshot: its width and height (u32, little endian), then RGBA,
-/// no wider than [`STAGE_FILE_WIDTH`].
-fn stage_file(shot: &Shot) -> Vec<u8> {
+/// Writes the stage snapshot header and RGBA pixels into `file`, reusing allocations.
+fn stage_file_into(shot: &Shot, rgba_scratch: &mut Vec<u8>, file: &mut Vec<u8>) {
     let width = shot.size.0.clamp(1, STAGE_FILE_WIDTH);
     let height = ((shot.size.1 as u64 * width as u64 + shot.size.0 as u64 / 2) / shot.size.0.max(1) as u64)
         .max(1) as u32;
-    let cut = Cut::new(shot.size, (width, height), Fit::Stretch, Framing::default()).apply(&shot.bgra);
-    let mut file = Vec::with_capacity(8 + cut.len());
+    Cut::new(shot.size, (width, height), Fit::Stretch, Framing::default())
+        .apply_bgra_to_rgba(&shot.bgra, rgba_scratch);
+    file.clear();
+    file.reserve(8 + rgba_scratch.len());
     file.extend_from_slice(&width.to_le_bytes());
     file.extend_from_slice(&height.to_le_bytes());
-    file.extend(cut.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]));
-    file
+    file.extend_from_slice(rgba_scratch);
 }
 
 /// Written beside and moved in place: a reader never sees half a page.
@@ -205,10 +233,11 @@ fn write_stage(path: &str, file: &[u8]) {
     }
 }
 
-/// The one frame waiting to be written, and whether there will be more.
+/// The one frame waiting to be written, one recycled pixel buffer, and whether the capture closed.
 #[derive(Default)]
 struct Parcel {
     frame: Option<Shot>,
+    spare: Option<Vec<u8>>,
     closed: bool,
 }
 
@@ -218,29 +247,69 @@ struct Mailbox {
     wake: Condvar,
 }
 
+type GoneCallback = Box<dyn Fn()>;
+
+thread_local! {
+    /// Invoked on the GTK main loop when the writer thread sees the device pipe close.
+    static ON_GONE: RefCell<Option<GoneCallback>> = const { RefCell::new(None) };
+}
+
+/// Takes one async snapshot of `page` and pushes it into `mailbox` (reusing its spare buffer).
+fn request_snapshot(
+    page: &WebView,
+    asked: &Rc<Cell<bool>>,
+    mailbox: &Arc<Mailbox>,
+    look: &Rc<RefCell<Look>>,
+) {
+    if asked.replace(true) {
+        return;
+    }
+    let (asked, mailbox, look) = (asked.clone(), mailbox.clone(), look.clone());
+    page.snapshot(SnapshotRegion::Visible, SnapshotOptions::NONE, gio::Cancellable::NONE, move |answer| {
+        asked.set(false);
+        let spare = mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner()).spare.take();
+        if let Some((bgra, size)) = answer.ok().and_then(|texture| bgra_of(&texture, spare)) {
+            let look = look.borrow();
+            let shot = Shot { bgra, size, fit: look.fit, framing: look.framing, stage: look.stage.clone() };
+            let mut parcel = mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = parcel.frame.replace(shot) {
+                parcel.spare = Some(old.bgra);
+            }
+            mailbox.wake.notify_one();
+        }
+    });
+}
+
 /// Takes the page's picture at the device's rate and hands it to the writing thread.
 pub struct Capture {
     mailbox: Arc<Mailbox>,
+    page: WebView,
+    interval: Duration,
+    asked: Rc<Cell<bool>>,
+    look: Rc<RefCell<Look>>,
+    timer: Rc<RefCell<Option<glib::SourceId>>>,
+    paused: Cell<bool>,
 }
 
 impl Capture {
-    /// Starts capturing `page`. While `paused` says so no pictures are taken: the
-    /// device keeps the frame it has. `gone` is called on the main loop when the
-    /// reader of the frames went away.
+    /// Starts capturing `page`. While paused the GLib timer is removed completely so
+    /// zero wakeups occur. `gone` is invoked on the main loop when the frame reader closes.
     pub fn start(
         page: &WebView,
         frames: Frames,
         fps: u32,
-        paused: std::rc::Rc<std::cell::Cell<bool>>,
-        look: std::rc::Rc<std::cell::RefCell<Look>>,
+        look: Rc<RefCell<Look>>,
         gone: impl Fn() + 'static,
     ) -> Self {
+        ON_GONE.with(|slot| *slot.borrow_mut() = Some(Box::new(gone)));
         let mailbox = Arc::new(Mailbox::default());
         let theirs = mailbox.clone();
-        let (said, heard) = std::sync::mpsc::channel::<()>();
         // SAFETY: the daemon opened this descriptor for us and nobody else here uses it.
         let mut sink = unsafe { std::fs::File::from_raw_fd(frames.fd) };
         let writer = move || {
+            let mut rgb_buf = Vec::new();
+            let mut stage_rgba = Vec::new();
+            let mut stage_buf = Vec::new();
             loop {
                 let shot = {
                     let mut parcel = theirs.parcel.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,13 +323,27 @@ impl Capture {
                         parcel = theirs.wake.wait(parcel).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                // The cutting is done here, off the main loop.
+                // The cutting is done here, off the main loop, reusing buffers across frames.
                 if let Some(path) = &shot.stage {
-                    write_stage(path, &stage_file(&shot));
+                    stage_file_into(&shot, &mut stage_rgba, &mut stage_buf);
+                    write_stage(path, &stage_buf);
                 }
-                let frame = device_frame(&shot, frames.size);
-                if sink.write_all(&frame).and_then(|()| sink.flush()).is_err() {
-                    let _ = said.send(());
+                device_frame_into(&shot, frames.size, &mut rgb_buf);
+                // Return the pixel buffer to the main loop for the next snapshot.
+                {
+                    let mut parcel = theirs.parcel.lock().unwrap_or_else(|e| e.into_inner());
+                    if !parcel.closed {
+                        parcel.spare = Some(shot.bgra);
+                    }
+                }
+                if sink.write_all(&rgb_buf).and_then(|()| sink.flush()).is_err() {
+                    glib::MainContext::default().invoke(|| {
+                        ON_GONE.with(|slot| {
+                            if let Some(callback) = slot.borrow().as_ref() {
+                                callback();
+                            }
+                        });
+                    });
                     return;
                 }
             }
@@ -268,68 +351,83 @@ impl Capture {
         if let Err(error) = std::thread::Builder::new().name("frames".to_owned()).spawn(writer) {
             crate::log::warning(&format!("frames are not written: {error}"));
         }
-        // The writer's word that the reader is gone, looked for between frames.
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            if heard.try_recv().is_ok() {
-                gone();
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
-        });
 
         // One picture at a time: a page slower than the rate is asked again when it
         // has answered, not while it still draws.
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 240)));
-        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let page = page.clone();
-        let ours = mailbox.clone();
-        glib::timeout_add_local(interval, move || {
-            if (paused.get() && !look.borrow().once) || asked.replace(true) {
-                return glib::ControlFlow::Continue;
-            }
-            look.borrow_mut().once = false;
-            let (asked, ours, look) = (asked.clone(), ours.clone(), look.clone());
-            page.snapshot(
-                SnapshotRegion::Visible,
-                SnapshotOptions::NONE,
-                gio::Cancellable::NONE,
-                move |answer| {
-                    asked.set(false);
-                    if let Some((bgra, size)) = answer.ok().and_then(|texture| bgra_of(&texture)) {
-                        let look = look.borrow();
-                        let shot = Shot {
-                            bgra,
-                            size,
-                            fit: look.fit,
-                            framing: look.framing,
-                            stage: look.stage.clone(),
-                        };
-                        ours.parcel.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(shot);
-                        ours.wake.notify_one();
-                    }
-                },
-            );
+        let capture = Self {
+            mailbox,
+            page: page.clone(),
+            interval,
+            asked: Rc::new(Cell::new(false)),
+            look,
+            timer: Rc::new(RefCell::new(None)),
+            paused: Cell::new(false),
+        };
+        capture.arm_timer();
+        capture
+    }
+
+    fn arm_timer(&self) {
+        if self.timer.borrow().is_some() {
+            return;
+        }
+        let page = self.page.clone();
+        let asked = self.asked.clone();
+        let mailbox = self.mailbox.clone();
+        let look = self.look.clone();
+        let id = glib::timeout_add_local(self.interval, move || {
+            request_snapshot(&page, &asked, &mailbox, &look);
             glib::ControlFlow::Continue
         });
-        Self { mailbox }
+        *self.timer.borrow_mut() = Some(id);
+    }
+
+    /// Stops the capture timer completely on pause (0 Hz wakeups) and drops idle buffer;
+    /// re-arms it on resume.
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.replace(paused) == paused {
+            return;
+        }
+        if paused {
+            if let Some(id) = self.timer.borrow_mut().take() {
+                id.remove();
+            }
+            self.mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner()).spare = None;
+        } else {
+            self.arm_timer();
+        }
+    }
+
+    /// Takes a single snapshot immediately (for framing or stage updates while paused).
+    pub fn trigger_once(&self) {
+        request_snapshot(&self.page, &self.asked, &self.mailbox, &self.look);
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+        ON_GONE.with(|slot| *slot.borrow_mut() = None);
+        let mut parcel = self.mailbox.parcel.lock().unwrap_or_else(|e| e.into_inner());
+        parcel.closed = true;
+        parcel.spare = None;
         self.mailbox.wake.notify_one();
     }
 }
 
 /// A picture of the page as GDK keeps it: four bytes a pixel, blue, green, red,
-/// alpha. On an output with a scale it has more pixels than the stage.
-fn bgra_of(texture: &gdk::Texture) -> Option<(Vec<u8>, (u32, u32))> {
+/// alpha. Reuses `spare` to avoid per-frame allocations.
+fn bgra_of(texture: &gdk::Texture, spare: Option<Vec<u8>>) -> Option<(Vec<u8>, (u32, u32))> {
     let (width, height) = (u32::try_from(texture.width()).ok()?, u32::try_from(texture.height()).ok()?);
     if width == 0 || height == 0 {
         return None;
     }
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let needed = width as usize * height as usize * 4;
+    let mut pixels = spare.unwrap_or_default();
+    pixels.resize(needed, 0);
     texture.download(&mut pixels, width as usize * 4);
     Some((pixels, (width, height)))
 }
@@ -344,6 +442,18 @@ mod tests {
 
     fn plain() -> Framing {
         Framing { zoom: 1.0, shift_x: 0.0, shift_y: 0.0 }
+    }
+
+    fn device_frame(shot: &Shot, device: (u32, u32)) -> Vec<u8> {
+        let mut out = Vec::new();
+        device_frame_into(shot, device, &mut out);
+        out
+    }
+
+    fn stage_file(shot: &Shot) -> Vec<u8> {
+        let (mut rgba, mut file) = (Vec::new(), Vec::new());
+        stage_file_into(shot, &mut rgba, &mut file);
+        file
     }
 
     #[test]
@@ -390,13 +500,17 @@ mod tests {
     #[test]
     fn the_page_is_drawn_as_finely_as_the_device_needs() {
         let (stage, device) = ((1920, 1080), (480, 480));
-        // Covered at 100 %: the device needs 0.44 of the stage's pixels, never less than half.
-        assert_eq!(render_scale(stage, device, Fit::Cover, 1.0), 0.5);
+        // Covered at 100 %: 480/1080 = 0.44 -> rounded to next eighth = 0.5.
+        assert_eq!(render_scale(stage, device, Fit::Cover, 1.0, false), 0.5);
+        // Small device without snapshot drops to 0.25 floor; active snapshot bumps to 0.5.
+        assert_eq!(render_scale(stage, (240, 240), Fit::Cover, 1.0, false), 0.25);
+        assert_eq!(render_scale(stage, (240, 240), Fit::Cover, 1.0, true), 0.5);
         // Enlarged 1.6 times: 0.71, to the next eighth.
-        assert_eq!(render_scale(stage, device, Fit::Cover, 1.6), 0.75);
+        assert_eq!(render_scale(stage, device, Fit::Cover, 1.6, false), 0.75);
         // More than the stage's own pixels is not drawn.
-        assert_eq!(render_scale(stage, device, Fit::Cover, 2.57), 1.0);
-        assert_eq!(render_scale(stage, (1920, 200), Fit::Contain, 1.0), 0.5);
+        assert_eq!(render_scale(stage, device, Fit::Cover, 2.57, false), 1.0);
+        assert_eq!(render_scale(stage, (1920, 200), Fit::Contain, 1.0, true), 0.5);
+        assert_eq!(render_scale(stage, (1920, 200), Fit::Contain, 1.0, false), 0.25);
     }
 
     #[test]

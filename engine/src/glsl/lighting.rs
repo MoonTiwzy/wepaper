@@ -40,11 +40,20 @@ vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewVector
 	for (int l = 0; l < WEPAPER_LIGHTS; ++l)
 	{
 		vec4 colorRadius = g_LightsColorRadius[l];
+		if (dot(colorRadius.rgb, colorRadius.rgb) == 0.0)
+		{
+			continue;
+		}
 		vec4 positionExponent = g_LightsPositionExponent[l];
 		vec3 one;
 		if (colorRadius.w > 0.0)
 		{
-			one = ComputePBRLightShadow(normal, positionExponent.xyz - worldPos, viewVector, albedo,
+			vec3 delta = positionExponent.xyz - worldPos;
+			if (dot(delta, delta) >= colorRadius.w * colorRadius.w)
+			{
+				continue;
+			}
+			one = ComputePBRLightShadow(normal, delta, viewVector, albedo,
 				colorRadius.rgb, colorRadius.w, positionExponent.w, specularTint, baseReflectance, roughness,
 				metallic, 1.0);
 		}

@@ -6,6 +6,8 @@ use wepaper_engine::gpu::{Context, Target, TextureFormat};
 use wepaper_engine::scene::FrameInput;
 use wepaper_engine::{Engine, Fill, Options, Viewport};
 
+use crate::daemon::settings::Renderer;
+
 use super::{Failure, cache_dir, parse_property, parse_size};
 
 pub const USAGE: &str = "\
@@ -22,6 +24,7 @@ Renders one frame of a scene or video wallpaper to a PNG. Needs no compositor.
       --fill MODE      cover (default), contain or stretch
   -p, --property K=V   set a user property (repeatable)
       --assets DIR     Wallpaper Engine's assets folder (default: found in Steam)
+      --renderer MODE  gpu (default) or cpu (Mesa software GL, zero VRAM)
       --device NODE    the GPU to render on, e.g. /dev/dri/renderD128
       --no-cache       do not read or write the program cache
       --stats          print load and frame times and memory to stderr
@@ -31,8 +34,8 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
     use lexopt::prelude::*;
     let (mut wallpaper, mut output, mut assets, mut device) =
         (None::<String>, None::<PathBuf>, None::<PathBuf>, None::<String>);
-    let (mut size, mut time, mut frames, mut fill, mut cache, mut stats) =
-        ((1920, 1080), 0.0f64, 1u32, Fill::Cover, true, false);
+    let (mut size, mut time, mut frames, mut fill, mut cache, mut stats, mut renderer) =
+        ((1920, 1080), 0.0f64, 1u32, Fill::Cover, true, false, Renderer::Gpu);
     let mut properties = Vec::new();
     let text = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
     while let Some(arg) = args.next().map_err(|e| e.to_string())? {
@@ -58,6 +61,11 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
                 properties.push(parse_property(&text(args.value().map_err(|e| e.to_string())?))?)
             }
             Long("assets") => assets = Some(args.value().map_err(|e| e.to_string())?.into()),
+            Long("renderer") => {
+                let name = text(args.value().map_err(|e| e.to_string())?);
+                renderer = Renderer::from_name(&name)
+                    .ok_or_else(|| format!("unknown renderer '{name}': gpu or cpu"))?;
+            }
             Long("device") => device = Some(text(args.value().map_err(|e| e.to_string())?)),
             Long("no-cache") => cache = false,
             Long("stats") => stats = true,
@@ -73,7 +81,18 @@ pub fn run(mut args: lexopt::Parser) -> Result<(), Failure> {
     let output = output.ok_or("where to? (-o file.png)")?;
 
     let started = std::time::Instant::now();
-    let context = Context::headless(device.as_deref()).map_err(|e| e.to_string())?;
+    let context = match renderer {
+        Renderer::Cpu => {
+            if device.is_some() {
+                return Err("--device cannot be used with --renderer cpu".to_owned());
+            }
+            let gl_threads = crate::daemon::settings::Settings::default().effective_gl_threads();
+            // SAFETY: `wepaper render` is strictly single-threaded before EGL/mpv starts.
+            unsafe { super::prepare_software_gl_env(gl_threads) };
+            Context::software().map_err(|e| e.to_string())?
+        }
+        Renderer::Gpu => Context::headless(device.as_deref()).map_err(|e| e.to_string())?,
+    };
     let options = Options { assets, cache_dir: cache.then(cache_dir), ..Options::default() };
     let mut engine = Engine::new(context.gl(), options).map_err(|e| e.to_string())?;
     let viewport = Viewport { width: size.0, height: size.1 };

@@ -80,11 +80,55 @@ impl Archive {
         self.index.contains_key(&normalize(name).1)
     }
 
+    /// Size in bytes of `name`; `None` when the archive has no such file.
+    pub fn entry_len(&self, name: &str) -> Option<u64> {
+        Some(self.entries[*self.index.get(&normalize(name).1)?].length)
+    }
+
     /// The contents of `name`; `None` when the archive has no such file.
     pub fn read(&self, name: &str) -> Option<io::Result<Vec<u8>>> {
         let entry = &self.entries[*self.index.get(&normalize(name).1)?];
         let mut data = vec![0; entry.length as usize];
         Some(self.file.read_exact_at(&mut data, entry.offset).map(|()| data))
+    }
+
+    /// Reads `dst.len()` bytes of `name` starting at `offset`; `None` when the archive
+    /// has no such file.
+    pub fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Option<io::Result<()>> {
+        let entry = &self.entries[*self.index.get(&normalize(name).1)?];
+        let Some(end) = offset.checked_add(dst.len() as u64) else {
+            return Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow")));
+        };
+        if end > entry.length {
+            return Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of archive entry")));
+        }
+        if dst.is_empty() {
+            return Some(Ok(()));
+        }
+        Some(self.file.read_exact_at(dst, entry.offset + offset))
+    }
+
+    /// Reads `length` bytes of `name` starting at `offset`; `None` when the archive has
+    /// no such file.
+    pub fn read_at(&self, name: &str, offset: u64, length: usize) -> Option<io::Result<Vec<u8>>> {
+        let entry = &self.entries[*self.index.get(&normalize(name).1)?];
+        let Some(end) = offset.checked_add(length as u64) else {
+            return Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow")));
+        };
+        if end > entry.length {
+            return Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of archive entry")));
+        }
+        let mut data = vec![0; length];
+        if length == 0 {
+            return Some(Ok(data));
+        }
+        Some(self.file.read_exact_at(&mut data, entry.offset + offset).map(|()| data))
+    }
+
+    /// Backing file handle and byte range for `name` (used by [`super::FileHandle`]).
+    pub(super) fn entry_file(&self, name: &str) -> Option<(&File, u64, u64)> {
+        let entry = &self.entries[*self.index.get(&normalize(name).1)?];
+        Some((&self.file, entry.offset, entry.length))
     }
 
     /// An identity that changes when the file on disk does: what caches key on.

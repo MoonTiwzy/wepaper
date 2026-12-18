@@ -143,11 +143,11 @@ impl<P: Player> SoundLayer<P> {
     /// Brings the player in line with what the layer is to do at `now`, the scene's
     /// time in seconds. Run every frame.
     pub(crate) fn tick(&mut self, now: f64, hearing: Hearing) {
-        if !hearing.audible || self.state == State::Stopped || self.files.is_empty() {
+        let level = hearing.volume * self.volume;
+        if !hearing.audible || self.state == State::Stopped || self.files.is_empty() || level <= 0.0 {
             self.player = None;
             return;
         }
-        let level = hearing.volume * self.volume;
         let paused = hearing.paused || self.state == State::Paused;
         if let Some(player) = &mut self.player {
             if player.ended() {
@@ -357,5 +357,18 @@ mod tests {
         sound.tick(0.1, ON);
         sound.hold(true);
         assert_eq!(heard(), ["play a.mp3 loop=true volume=40", "paused=true"]);
+    }
+
+    #[test]
+    fn at_zero_volume_there_is_no_player() {
+        let mut sound = layer(&["a.mp3"], "loop", false);
+        sound.tick(0.0, Hearing { volume: 0.0, ..ON });
+        assert!(heard().is_empty() && !sound.sounding());
+        sound.tick(0.1, ON);
+        assert!(sound.sounding());
+        sound.volume = 0.0;
+        sound.tick(0.2, ON);
+        assert_eq!(heard(), ["play a.mp3 loop=true volume=40", "gone"]);
+        assert!(!sound.sounding() && sound.is_playing());
     }
 }

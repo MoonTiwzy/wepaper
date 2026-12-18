@@ -5,7 +5,7 @@ use super::def::{AnimationMode, Renderer};
 use super::particle::Particle;
 use super::rng::fixed_unit;
 use super::sim::ParticleSystem;
-use super::value::{Vec3, add, cross, direction, length, lerp, sub};
+use super::value::{Vec3, add, cross, direction, lerp, sub};
 use super::{Batch, View};
 
 /// `a_Position`, `a_TexCoordVec4`, `a_Color`, `a_TexCoordVec4C1`, `a_TexCoordC2`.
@@ -88,44 +88,69 @@ impl ParticleSystem {
         ]
     }
 
-    /// Where in the sprite sheet a particle is, as the fraction of the sheet the
-    /// shader turns into a frame.
-    fn sheet_position(&self, particle: &Particle) -> f32 {
-        match self.def.animation() {
-            AnimationMode::Sequence => {
-                let played = (particle.life() * self.def.sequence_multiplier()).rem_euclid(1.0);
-                if played.is_finite() { played.min(0.9999) } else { 0.0 }
-            }
-            AnimationMode::RandomFrame => fixed_unit(particle.seed, FRAME_SALT),
-            AnimationMode::Once => (particle.life() * self.def.sequence_multiplier()).clamp(0.0, 0.9999),
-        }
-    }
-
     /// Six vertices per particle. With `along_velocity` the shader builds the quad
     /// from the velocity, which then must have a direction.
     fn sprites(&self, along_velocity: bool, out: &mut Vec<f32>) {
         out.reserve(self.particles.len() * 6 * SPRITE_STRIDE);
+        let world_space = self.def.world_space();
+        let single_anchor = if world_space {
+            Some([0.0; 3])
+        } else if self.particles.is_empty() {
+            return;
+        } else {
+            let first = self.particles[0].source;
+            if self.particles.iter().all(|p| p.source == first) {
+                Some(self.anchor(&self.particles[0]))
+            } else {
+                None
+            }
+        };
+        let instance = self.def.instance;
+        let animation = self.def.animation();
+        let seq_mul = self.def.sequence_multiplier();
         for particle in &self.particles {
-            let at = add(self.anchor(particle), particle.position);
-            let color = self.color_of(particle);
+            let anchor = match single_anchor {
+                Some(a) => a,
+                None => self.anchor(particle),
+            };
+            let at = add(anchor, particle.position);
+            let color = [
+                (particle.now_color[0] * instance.color[0]).max(0.0),
+                (particle.now_color[1] * instance.color[1]).max(0.0),
+                (particle.now_color[2] * instance.color[2]).max(0.0),
+                (particle.now_alpha * instance.alpha).max(0.0),
+            ];
             // The shader spreads a quad one "size" across. Measured against Wallpaper
             // Engine's own pictures of wallpapers, a sprite is half its size across,
             // as a ribbon is half its size to each side.
             let size = particle.now_size.max(0.0) * 0.5;
-            let velocity = if along_velocity && length(particle.velocity) < 1e-4 {
-                [0.0, 1e-4, 0.0]
+            let velocity = if along_velocity {
+                let v = particle.velocity;
+                if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 1e-8 { [0.0, 1e-4, 0.0] } else { v }
             } else {
                 particle.velocity
             };
-            let sheet = self.sheet_position(particle);
-            for (across, along) in CORNERS {
-                out.extend_from_slice(&[
+            let sheet = match animation {
+                AnimationMode::Sequence => {
+                    let played = (particle.life() * seq_mul).rem_euclid(1.0);
+                    if played.is_finite() { played.min(0.9999) } else { 0.0 }
+                }
+                AnimationMode::RandomFrame => fixed_unit(particle.seed, FRAME_SALT),
+                AnimationMode::Once => (particle.life() * seq_mul).clamp(0.0, 0.9999),
+            };
+            let rot_x = particle.rotation[0];
+            let rot_y = particle.rotation[1];
+            let rot_z = particle.rotation[2];
+            let mut quad = [0.0f32; 6 * SPRITE_STRIDE];
+            for (ci, &(across, along)) in CORNERS.iter().enumerate() {
+                let base = ci * SPRITE_STRIDE;
+                quad[base..base + SPRITE_STRIDE].copy_from_slice(&[
                     at[0],
                     at[1],
                     at[2],
                     across,
                     along,
-                    particle.rotation[2],
+                    rot_z,
                     size,
                     color[0],
                     color[1],
@@ -135,10 +160,11 @@ impl ParticleSystem {
                     velocity[1],
                     velocity[2],
                     sheet,
-                    particle.rotation[0],
-                    particle.rotation[1],
+                    rot_x,
+                    rot_y,
                 ]);
             }
+            out.extend_from_slice(&quad);
         }
     }
 
@@ -174,22 +200,39 @@ impl ParticleSystem {
             let particles = end - first;
             if particles >= 2 {
                 let knots = (particles - 1) * pieces + 1;
+                let last = particles as isize - 1;
+                let load = |seg: isize| self.knot_of(self.roped(first + seg.clamp(0, last) as usize));
+                let mut cur_seg: usize = 0;
+                let mut k_m1 = load(-1);
+                let mut k0 = load(0);
+                let mut k1 = load(1);
+                let mut k2 = load(2);
+                let inv_pieces = 1.0 / pieces as f32;
                 let knot = |index: usize| {
                     let (segment, step) = (index / pieces, index % pieces);
-                    let at = |offset: isize| {
-                        self.knot_of(self.roped(
-                            first + (segment as isize + offset).clamp(0, particles as isize - 1) as usize,
-                        ))
-                    };
-                    let (from, to) = (at(0), at(1));
-                    if step == 0 {
-                        return from;
+                    if segment != cur_seg {
+                        if segment == cur_seg + 1 {
+                            k_m1 = k0;
+                            k0 = k1;
+                            k1 = k2;
+                            k2 = load(segment as isize + 2);
+                        } else {
+                            let s = segment as isize;
+                            k_m1 = load(s - 1);
+                            k0 = load(s);
+                            k1 = load(s + 1);
+                            k2 = load(s + 2);
+                        }
+                        cur_seg = segment;
                     }
-                    let t = step as f32 / pieces as f32;
+                    if step == 0 {
+                        return k0;
+                    }
+                    let t = step as f32 * inv_pieces;
                     Knot {
-                        at: catmull_rom(at(-1).at, from.at, to.at, at(2).at, t),
-                        half: from.half + (to.half - from.half) * t,
-                        color: [0, 1, 2, 3].map(|c| from.color[c] + (to.color[c] - from.color[c]) * t),
+                        at: catmull_rom(k_m1.at, k0.at, k1.at, k2.at, t),
+                        half: k0.half + (k1.half - k0.half) * t,
+                        color: [0, 1, 2, 3].map(|c| k0.color[c] + (k1.color[c] - k0.color[c]) * t),
                     }
                 };
                 ribbon(out, view.forward, knots, knot, knots as f32);
@@ -248,7 +291,7 @@ fn catmull_rom(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: f32) -> Vec3 {
 
 /// Writes a ribbon through `knots` points; `length` is what the shader divides a
 /// piece's number by to get its texture coordinate.
-fn ribbon(out: &mut Vec<f32>, forward: Vec3, knots: usize, knot: impl Fn(usize) -> Knot, length: f32) {
+fn ribbon(out: &mut Vec<f32>, forward: Vec3, knots: usize, mut knot: impl FnMut(usize) -> Knot, length: f32) {
     if knots < 2 {
         return;
     }
@@ -291,7 +334,8 @@ fn write_piece(
     // `delta - (end - c2)`; these make them the tangents above.
     let control_from = sub(to.at, tangent_from);
     let control_to = add(from.at, tangent_to);
-    for (across, along) in CORNERS {
+    let mut piece = [0.0f32; 6 * ROPE_STRIDE];
+    for (ci, &(across, along)) in CORNERS.iter().enumerate() {
         let (side, half) = if along == 0.0 { (side_from, from.half) } else { (side_to, to.half) };
         // The stock shader offsets by `side * across * 2.0 - 1.0`: one-sided, and a
         // unit off on every axis. Shifting all four points of the vertex by the
@@ -299,7 +343,8 @@ fn write_piece(
         let shift = [1.0 - side[0] * half, 1.0 - side[1] * half, 1.0 - side[2] * half];
         let (start, end) = (add(from.at, shift), add(to.at, shift));
         let (c1, c2) = (add(control_from, shift), add(control_to, shift));
-        out.extend_from_slice(&[
+        let base = ci * ROPE_STRIDE;
+        piece[base..base + ROPE_STRIDE].copy_from_slice(&[
             start[0],
             start[1],
             start[2],
@@ -328,6 +373,7 @@ fn write_piece(
             from.color[3],
         ]);
     }
+    out.extend_from_slice(&piece);
 }
 
 #[cfg(test)]

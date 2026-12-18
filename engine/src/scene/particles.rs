@@ -50,6 +50,12 @@ pub(crate) struct ParticleLayer {
     overrides: Value,
     /// Whether any value in `overrides` follows a user property.
     follows_properties: bool,
+    /// Whether any control point is positioned in scene (world) space.
+    has_world_control_points: bool,
+    /// Whether this system or any child tracks the pointer.
+    uses_pointer: bool,
+    /// Whether the system has run its initial step (prewarm + first vertex upload).
+    stepped: bool,
     /// The values of the override a script computes: their names and what they are now.
     scripted: Vec<(String, Vec<f32>)>,
     scratch: Vec<f32>,
@@ -113,9 +119,10 @@ fn attach_children(files: &Files, system: &mut ParticleSystem, depth: usize) {
 /// Compiles what draws one system.
 fn part(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     system: &ParticleSystem,
+    lazy: bool,
 ) -> Result<Part, String> {
     let def = system.def();
     let path = def.material();
@@ -130,24 +137,24 @@ fn part(
         combos.insert((*name).to_owned(), *value);
     }
     // The sprite sheet, when the system's texture is one.
-    let texture = pass.textures.first().and_then(|name| name.as_deref()).and_then(|name| {
-        match engine.share.texture(files, name) {
-            Ok(Loaded::Picture(texture)) => Some(texture),
+    let texture_meta = pass.textures.first().and_then(|name| name.as_deref()).and_then(|name| {
+        let loaded =
+            if lazy { engine.share.texture_lazy(files, name) } else { engine.share.texture(files, name) };
+        match loaded {
+            Ok(Loaded::Picture(texture)) => Some((texture.resolution, texture.sprites.clone())),
             _ => None,
         }
     });
     let sprites = matches!(batch.renderer, Renderer::Sprite | Renderer::SpriteTrail);
-    let frame = texture
-        .as_ref()
-        .filter(|_| sprites)
-        .and_then(|texture| Some((texture.sprites.as_ref()?.frames.first().copied()?, texture.clone())));
+    let frame = texture_meta.as_ref().filter(|_| sprites).and_then(|(resolution, sprites)| {
+        Some((sprites.as_ref()?.frames.first().copied()?, *resolution, sprites.as_ref()?.frames.len()))
+    });
     let mut sheet = [0.0; 4];
     match &frame {
-        Some((first, texture)) => {
-            let [stored_w, stored_h, picture_w, _] = texture.resolution;
-            let frames = texture.sprites.as_ref().map_or(1, |sheet| sheet.frames.len());
+        Some((first, resolution, frames)) => {
+            let [stored_w, stored_h, picture_w, _] = *resolution;
             let (width, height) = (first.width.abs().max(1.0), first.height.abs().max(1.0));
-            sheet = [width / stored_w, height / stored_h, frames as f32, height / width];
+            sheet = [width / stored_w, height / stored_h, *frames as f32, height / width];
             combos.insert("SPRITESHEET".to_owned(), 1);
             combos.insert("SPRITESHEETBLEND".to_owned(), i32::from(def.blends_frames()));
             combos.insert("SPRITESHEETBLENDNPOT".to_owned(), i32::from(stored_w != picture_w));
@@ -168,6 +175,7 @@ fn part(
             constants: &super::build::constants(pass),
             buffers: &[],
             slots: &[],
+            lazy,
         },
         bindings,
     )?;
@@ -191,11 +199,12 @@ impl ParticleLayer {
     /// `seed` picks the particles: the same seed plays the same.
     pub(crate) fn build(
         engine: &mut Engine,
-        files: &Files,
+        files: &Rc<Files>,
         bindings: &mut Bindings,
         object: &ParticleObject,
         index: usize,
         seed: u64,
+        lazy: bool,
     ) -> Result<Self, String> {
         let mut def = read_def(files, &object.file)?;
         def.apply_override(&resolved(&object.overrides, &bindings.properties));
@@ -205,9 +214,11 @@ impl ParticleLayer {
 
         let mut systems = Vec::new();
         visit(&system, &mut |system| systems.push(system));
+        let has_world_control_points = def.has_world_control_points();
+        let uses_pointer = system.uses_pointer();
         let mut parts = Vec::with_capacity(systems.len());
         for system in systems {
-            parts.push(part(engine, files, bindings, system)?);
+            parts.push(part(engine, files, bindings, system, lazy)?);
         }
         let follows_properties = object.overrides.members().any(|(_, value)| !value.get("user").is_null());
         let mut scripted = Vec::new();
@@ -233,9 +244,22 @@ impl ParticleLayer {
             parts,
             overrides: object.overrides.clone(),
             follows_properties,
+            has_world_control_points,
+            uses_pointer,
+            stepped: false,
             scripted,
             scratch: Vec::new(),
         })
+    }
+
+    /// Whether any system in this layer follows the pointer.
+    pub(crate) fn uses_pointer(&self) -> bool {
+        self.uses_pointer
+    }
+
+    /// Whether the system has particles alive or can still emit more.
+    pub(crate) fn is_active(&self) -> bool {
+        !self.stepped || !self.system.is_settled()
     }
 
     /// A user property changed: the values of the override that follow one are applied anew.
@@ -293,15 +317,26 @@ impl ParticleLayer {
         world: &Mat4,
         pointer: Option<[f32; 2]>,
     ) {
-        let to_local = world.inverse();
+        if seconds == 0.0 && self.stepped {
+            return;
+        }
+        self.stepped = true;
         self.environment.time = time;
-        self.environment.pointer = pointer.map(|at| to_local.transform_point([at[0], at[1], 0.0]));
-        let def = self.system.def().clone();
-        for (placed, point) in self.environment.control_points.iter_mut().zip(def.control_points()) {
-            // A point given in scene space stays put there whatever the layer does.
-            if point.world_space {
-                *placed = to_local.transform_point(point.offset);
+        let pointer = pointer.filter(|_| self.uses_pointer);
+        if self.has_world_control_points || pointer.is_some() {
+            let to_local = world.inverse();
+            self.environment.pointer = pointer.map(|at| to_local.transform_point([at[0], at[1], 0.0]));
+            if self.has_world_control_points {
+                let def = self.system.def().clone();
+                for (placed, point) in self.environment.control_points.iter_mut().zip(def.control_points()) {
+                    // A point given in scene space stays put there whatever the layer does.
+                    if point.world_space {
+                        *placed = to_local.transform_point(point.offset);
+                    }
+                }
             }
+        } else {
+            self.environment.pointer = None;
         }
         // A long gap (the first frame of a wallpaper shown mid-flight, a stall) is
         // simulated in steps the simulation takes whole.

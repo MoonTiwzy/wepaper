@@ -1,24 +1,43 @@
 //! The control tree: what a client can read, change and do.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use wepaper_engine::Fill;
+use wepaper_engine::{Fill, Wallpaper};
 use wepaper_ipc::{PROTOCOL, Request, error, ok, split_path};
 use wepaper_json::{Map, Value, obj};
 
-use super::plugins::{Happening, Kind};
-use super::settings::{KEYS, Remembered, Settings, typed_flag, typed_number};
-use super::{Daemon, Shown};
+use super::plugins::{Happening, Kind, RenderEnv};
+use super::settings::{KEYS, Remembered, Renderer, Settings, typed_flag, typed_number};
+use super::{Backend, Daemon, Shown, SlotMedia, fill_to_fit};
+
+thread_local! {
+    /// Cached `(captured_at, daytime_fraction)` updated at most once per second so the
+    /// render loop never invokes `localtime_r` every frame.
+    static DAYTIME_CACHE: Cell<Option<(Instant, f64)>> = const { Cell::new(None) };
+}
 
 /// The time of day, 0 (midnight) to 1, in the local time zone.
 pub(super) fn daytime() -> f32 {
-    // SAFETY: `time` and `localtime_r` are given valid pointers to locals.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut local: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut local);
-        (local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec) as f32 / 86400.0
-    }
+    let now = Instant::now();
+    DAYTIME_CACHE.with(|cell| {
+        if let Some((at, base)) = cell.get() {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            if elapsed < 1.0 {
+                return ((base + elapsed / 86400.0) % 1.0) as f32;
+            }
+        }
+        // SAFETY: `time` and `localtime_r` are given valid pointers to locals.
+        let fraction = unsafe {
+            let raw = libc::time(std::ptr::null_mut());
+            let mut local: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&raw, &mut local);
+            f64::from(local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec) / 86400.0
+        };
+        cell.set(Some((now, fraction)));
+        fraction as f32
+    })
 }
 
 /// Reads the config file into `settings` and returns the devices it describes. No
@@ -62,7 +81,12 @@ fn asks_heap(path: &[&str]) -> bool {
 fn heap() -> Value {
     // SAFETY: reads the allocator's statistics; no preconditions.
     let info = unsafe { libc::mallinfo2() };
-    obj! { "used" => info.uordblks as u64, "free" => info.fordblks as u64, "blocks" => info.hblkhd as u64 }
+    obj! {
+        "used" => info.uordblks as u64,
+        "free" => info.fordblks as u64,
+        "blocks" => info.hblkhd as u64,
+        "block_count" => info.hblks as u64,
+    }
 }
 
 #[cfg(not(target_env = "gnu"))]
@@ -71,8 +95,14 @@ fn heap() -> Value {
 }
 
 /// An output's node of the tree: what it is and what it shows.
-fn output_node(slot: &super::Slot, size: (u32, u32), scale: f64, device: bool) -> Value {
-    let wallpaper = match (&slot.wallpaper, &slot.shown.wallpaper) {
+fn output_node(
+    slot: &super::Slot,
+    wallpaper: Option<&Wallpaper>,
+    size: (u32, u32),
+    scale: f64,
+    device: bool,
+) -> Value {
+    let wallpaper = match (wallpaper, &slot.shown.wallpaper) {
         (Some(wallpaper), Some(folder)) => {
             let project = wallpaper.project();
             let mut node = Map::new();
@@ -121,7 +151,8 @@ impl Daemon {
             let (Some(name), Some(slot)) = (&head.name, self.slots.get(&head.id)) else { continue };
             let size = head.sheet.as_ref().map(|sheet| sheet.pixels()).unwrap_or((0, 0));
             let scale = head.sheet.as_ref().map_or(1.0, |sheet| f64::from(sheet.scale_120) / 120.0);
-            outputs.insert(name.clone(), output_node(slot, size, scale, false));
+            let wp = self.slot_wallpaper(slot);
+            outputs.insert(name.clone(), output_node(slot, wp, size, scale, false));
         }
         let mut devices = Map::new();
         for (name, spec) in &self.device_specs {
@@ -136,9 +167,10 @@ impl Daemon {
         }
         for device in &self.devices {
             let Some(slot) = self.slots.get(&device.id) else { continue };
-            outputs.insert(device.name.clone(), output_node(slot, device.spec.size, 1.0, true));
+            let wp = self.slot_wallpaper(slot);
+            outputs.insert(device.name.clone(), output_node(slot, wp, device.spec.size, 1.0, true));
         }
-        let memory = self.engine.gl().memory();
+        let memory = self.backend.gl_memory();
         let mut plugins = Map::new();
         for manifest in &self.plugins.manifests {
             let mut node = Map::new();
@@ -148,12 +180,15 @@ impl Daemon {
             match manifest.kind {
                 Kind::Service => node.insert("running", Value::from(self.plugins.running(&manifest.id))),
                 Kind::Shader => {
-                    let params = self
-                        .shaders
-                        .iter()
-                        .find(|(id, _)| *id == manifest.id)
-                        .map(|(_, pass)| pass.params.clone())
-                        .unwrap_or_default();
+                    let params: Vec<(String, f32)> = match self.backend.gl() {
+                        Some(gl) => gl
+                            .shaders
+                            .iter()
+                            .find(|(id, _)| *id == manifest.id)
+                            .map(|(_, pass)| pass.params.clone())
+                            .unwrap_or_default(),
+                        None => manifest.params.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+                    };
                     node.insert(
                         "params",
                         Value::Object(
@@ -174,13 +209,15 @@ impl Daemon {
             "devices" => Value::Object(devices),
             "outputs" => Value::Object(outputs),
             "memory" => obj! {
+                "renderer" => self.active_renderer.name(),
                 "textures" => memory.textures,
                 "buffers" => memory.targets,
                 "video" => memory.video,
-                "videos" => self.engine.videos().playing(),
+                "shm" => self.shm_bytes(),
+                "videos" => self.backend.videos_playing(),
                 "optimising" => self.optimising,
-                "listening" => self.engine.listening(),
-                "peak_effect_buffers" => self.engine.peak_buffers(),
+                "listening" => self.backend.listening(),
+                "peak_effect_buffers" => self.backend.peak_buffers(),
                 "heap" => if with_heap { heap() } else { Value::Null },
             },
         }
@@ -214,8 +251,18 @@ impl Daemon {
             Request::Version => Ok(obj! {
                 "version" => env!("CARGO_PKG_VERSION"),
                 "protocol" => PROTOCOL,
-                "features" => vec![Value::from("scene"), Value::from("video"), Value::from("snapshot-look"), Value::from("snapshot-size"), Value::from("snapshot-rgba")],
-                "gpu" => &self.context.description,
+                "renderer" => self.active_renderer.name(),
+                "features" => vec![
+                    Value::from("scene"),
+                    Value::from("video"),
+                    Value::from("snapshot-look"),
+                    Value::from("snapshot-size"),
+                    Value::from("snapshot-rgba"),
+                    Value::from("cpu-renderer"),
+                    Value::from("render-scale"),
+                    Value::from("pause-vram"),
+                ],
+                "gpu" => self.backend.description(),
             }),
             Request::Get { path } => {
                 let parts = split_path(&path);
@@ -250,13 +297,15 @@ impl Daemon {
             }
             Request::Hide { output } => self.targets(output.as_deref()).map(|ids| {
                 for id in ids {
+                    self.detach_slot_media(id);
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
-                    slot.wallpaper = None;
                     slot.renderer = None;
                     slot.retiring = None;
                     slot.arriving = None;
                     slot.linger = false;
                     slot.ghost = None;
+                    slot.paused_since = None;
+                    slot.pause_tier = 0;
                     slot.shown = Shown::default();
                     slot.error = None;
                     slot.stale = true;
@@ -264,9 +313,15 @@ impl Daemon {
                     // it, and what is under the wallpaper shows.
                     let name = self.name_of(id);
                     if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
+                        if let Some(gl) = self.backend.gl_mut() {
+                            let _ = gl.make_current_surfaceless();
+                        }
+                        device.release_buffers();
                         // Nothing to send: the program's input closes, and it ends.
                         device.stop();
                     } else {
+                        self.backend.invalidate_surface(id);
+                        self.detach_shared_shm_head(id);
                         if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
                             head.sheet = None;
                         }
@@ -278,6 +333,8 @@ impl Daemon {
                         ..Happening::default()
                     });
                 }
+                self.prune_shared_shm();
+                self.sound_dirty = true;
                 self.state.last = Shown::default();
                 self.release();
                 self.save_state();
@@ -311,14 +368,50 @@ impl Daemon {
     }
 
     fn pause(&mut self, output: Option<&str>, paused: bool) -> Result<Value, String> {
-        for id in self.targets(output)? {
+        let now = Instant::now();
+        let ids = self.targets(output)?;
+        let mut touched_scenes = Vec::new();
+        for id in ids {
+            let mut scene_id = None;
             if let Some(slot) = self.slots.get_mut(&id) {
                 slot.paused = paused;
-                if let Some(wallpaper) = &mut slot.wallpaper {
-                    wallpaper.set_paused(paused);
+                if paused {
+                    // Tier 1 immediate reclamation: drop transient transition buffers.
+                    slot.ghost = None;
+                    if slot.paused_since.is_none() {
+                        slot.paused_since = Some(now);
+                    }
+                    slot.pause_tier = slot.pause_tier.max(1);
+                } else {
+                    slot.paused_since = None;
+                    slot.pause_tier = 0;
+                    slot.stale = true;
+                    slot.last_tick = now;
+                    slot.due = now;
+                }
+                match &mut slot.media {
+                    SlotMedia::Scene(sid) => scene_id = Some(*sid),
+                    SlotMedia::Video(wallpaper) => wallpaper.set_paused(paused),
+                    SlotMedia::None => {}
                 }
                 if let Some(renderer) = &mut slot.renderer {
                     renderer.send(&obj! { "cmd" => if paused { "pause" } else { "resume" } });
+                }
+            }
+            if paused && let Some(device) = self.devices.iter_mut().find(|d| d.id == id) {
+                if let Some(gl) = self.backend.gl_mut() {
+                    let _ = gl.make_current_surfaceless();
+                }
+                device.release_buffers();
+            }
+            if let Some(sid) = scene_id {
+                if !paused && let Some(shared) = self.shared_scenes.get_mut(&sid) {
+                    shared.evicted = false;
+                    shared.idle_sleeping = false;
+                    shared.last_tick = now;
+                }
+                if !touched_scenes.contains(&sid) {
+                    touched_scenes.push(sid);
                 }
             }
             let output = self.name_of(id).unwrap_or_default();
@@ -328,9 +421,13 @@ impl Daemon {
                 ..Happening::default()
             });
         }
+        for sid in touched_scenes {
+            self.sync_shared_scene_pause(sid);
+        }
+        self.sound_dirty = true;
         if paused {
-            // A frozen output needs no effect buffers until it plays again.
-            self.engine.trim();
+            // A frozen output needs no pooled effect buffers until it plays again.
+            self.backend.trim();
         }
         self.notify("paused", Value::from(paused));
         Ok(Value::Null)
@@ -423,22 +520,46 @@ impl Daemon {
                 self.pause(Some(name), paused).map(|_| ())
             }
             ["outputs", name, "look", key] => {
-                for id in self.targets(Some(name))? {
-                    let device = self.devices.iter().any(|device| device.id == id);
+                let ids = self.targets(Some(name))?;
+                // Validate first on a copy before mutating or forking any shared scene.
+                let mut probe = super::look::Look::default();
+                probe.set(key, value)?;
+                for &id in &ids {
+                    if *key == "rate" {
+                        self.fork_shared_scene_if_needed(id, &ids)?;
+                    }
+                    let is_device = self.devices.iter().any(|device| device.id == id);
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
                     slot.shown.look.set(key, value)?;
                     slot.stale = true;
-                    if let Some(wallpaper) = &mut slot.wallpaper {
-                        wallpaper.set_rate(slot.shown.look.rate);
-                        wallpaper.set_frame(slot.shown.look.frame());
+                    let rate = slot.shown.look.rate;
+                    let frame = slot.shown.look.frame();
+                    match &mut slot.media {
+                        SlotMedia::Scene(sid) => {
+                            if let Some(shared) = self.shared_scenes.get_mut(sid) {
+                                if *key == "rate" {
+                                    shared.rate_bits = rate.to_bits();
+                                }
+                                shared.wallpaper.set_frame(frame);
+                                shared.idle_sleeping = false;
+                            }
+                        }
+                        SlotMedia::Video(wallpaper) => {
+                            wallpaper.set_rate(rate);
+                            wallpaper.set_frame(frame);
+                        }
+                        SlotMedia::None => {}
                     }
-                    if let (true, Some(renderer)) = (device, &mut slot.renderer) {
+                    if let (true, Some(renderer)) = (is_device, &mut slot.renderer) {
                         renderer.send(
                             &slot.shown.look.plugin_frame(slot.shown.fill.unwrap_or(self.settings.fill)),
                         );
                     }
                 }
-                self.apply_sound();
+                if *key == "volume" {
+                    self.sound_dirty = true;
+                    self.apply_sound();
+                }
                 self.save_state();
                 Ok(())
             }
@@ -453,15 +574,23 @@ impl Daemon {
                     ),
                 };
                 for id in self.targets(Some(name))? {
-                    let device = self.devices.iter().any(|device| device.id == id);
+                    let is_device = self.devices.iter().any(|device| device.id == id);
                     if let Some(slot) = self.slots.get_mut(&id) {
                         slot.shown.fill = fill;
                         slot.stale = true;
-                        if let Some(wallpaper) = &mut slot.wallpaper {
-                            wallpaper.set_fill(fill.unwrap_or(self.settings.fill));
+                        let effective = fill.unwrap_or(self.settings.fill);
+                        match &mut slot.media {
+                            SlotMedia::Scene(sid) => {
+                                if let Some(shared) = self.shared_scenes.get_mut(sid) {
+                                    shared.wallpaper.set_fill(effective);
+                                    shared.idle_sleeping = false;
+                                }
+                            }
+                            SlotMedia::Video(wallpaper) => wallpaper.set_fill(effective),
+                            SlotMedia::None => {}
                         }
-                        if let (true, Some(renderer)) = (device, &mut slot.renderer) {
-                            renderer.send(&slot.shown.look.plugin_frame(fill.unwrap_or(self.settings.fill)));
+                        if let (true, Some(renderer)) = (is_device, &mut slot.renderer) {
+                            renderer.send(&slot.shown.look.plugin_frame(effective));
                         }
                     }
                 }
@@ -515,21 +644,55 @@ impl Daemon {
                     .find(|m| m.id == *id)
                     .ok_or_else(|| format!("there is no plugin \"{id}\""))?;
                 manifest.enabled = enabled;
-                if let Some((_, pass)) = self.shaders.iter_mut().find(|(shader, _)| shader == id) {
+                if let Some(gl) = self.backend.gl_mut()
+                    && let Some((_, pass)) = gl.shaders.iter_mut().find(|(shader, _)| shader == id)
+                {
                     pass.enabled = enabled;
                 }
+                self.retire_shared_shm();
                 self.redraw_all();
                 Ok(())
             }
             ["plugins", id, "params", param] => {
                 let number = typed_number(value).ok_or("a parameter takes a number")? as f32;
-                let (_, pass) = self
-                    .shaders
-                    .iter_mut()
-                    .find(|(shader, _)| shader == id)
+                let manifest_idx = self
+                    .plugins
+                    .manifests
+                    .iter()
+                    .position(|m| m.id == *id && m.kind == Kind::Shader)
                     .ok_or_else(|| format!("there is no shader plugin \"{id}\""))?;
-                if !pass.set(param, number) {
-                    return Err(format!("the shader of \"{id}\" has no parameter \"{param}\""));
+                if let Some(gl) = self.backend.gl_mut() {
+                    let (_, pass) = gl
+                        .shaders
+                        .iter_mut()
+                        .find(|(shader, _)| shader == id)
+                        .ok_or_else(|| format!("there is no shader plugin \"{id}\""))?;
+                    if !pass.set(param, number) {
+                        return Err(format!("the shader of \"{id}\" has no parameter \"{param}\""));
+                    }
+                    self.plugins.manifests[manifest_idx].params.insert((*param).to_owned(), number);
+                } else if self.plugins.manifests[manifest_idx].params.contains_key(*param) {
+                    // CPU mode before lazy GL init: update known manifest param without loading Mesa GL.
+                    self.plugins.manifests[manifest_idx].params.insert((*param).to_owned(), number);
+                } else {
+                    // Param not in manifest defaults: lazily compile shaders to verify all GLSL uniforms.
+                    let (auto_tex, max_width, limits) = self.output_render_limits();
+                    let gl = self.backend.ensure_cpu_gl(
+                        &self.settings,
+                        &self.plugins.manifests,
+                        auto_tex,
+                        limits,
+                        max_width,
+                    )?;
+                    let (_, pass) = gl
+                        .shaders
+                        .iter_mut()
+                        .find(|(shader, _)| shader == id)
+                        .ok_or_else(|| format!("there is no shader plugin \"{id}\""))?;
+                    if !pass.set(param, number) {
+                        return Err(format!("the shader of \"{id}\" has no parameter \"{param}\""));
+                    }
+                    self.plugins.manifests[manifest_idx].params.insert((*param).to_owned(), number);
                 }
                 self.redraw_all();
                 Ok(())
@@ -562,12 +725,47 @@ impl Daemon {
                 let mut changed = false;
                 let mut failure = None;
                 let mut remembered = Vec::new();
-                for id in ids {
+                let mut edited_scenes: Vec<(u64, Result<(), String>)> = Vec::new();
+                for &id in &ids {
+                    if let Err(why) = self.fork_shared_scene_if_needed(id, &ids) {
+                        failure = failure.or(Some(why));
+                        continue;
+                    }
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
-                    let Some(wallpaper) = &mut slot.wallpaper else { continue };
-                    // With `*`, an output whose wallpaper has no such value does not
-                    // undo the change on those that have.
-                    if let Err(why) = wallpaper.edit(rest, value) {
+                    let edit_res = match &mut slot.media {
+                        SlotMedia::None => continue,
+                        SlotMedia::Video(wallpaper) => wallpaper.edit(rest, value),
+                        SlotMedia::Scene(sid) => {
+                            let sid = *sid;
+                            if let Some((_, prev)) = edited_scenes.iter().find(|(s, _)| *s == sid) {
+                                prev.clone()
+                            } else {
+                                let res = match self.shared_scenes.get_mut(&sid) {
+                                    Some(shared) => {
+                                        let r = shared.wallpaper.edit(rest, value);
+                                        if r.is_ok() {
+                                            shared.idle_sleeping = false;
+                                            match rest {
+                                                ["properties", property] => {
+                                                    shared
+                                                        .properties
+                                                        .insert((*property).to_owned(), value.clone());
+                                                }
+                                                _ => {
+                                                    shared.edits.insert(rest.join("/"), value.clone());
+                                                }
+                                            }
+                                        }
+                                        r
+                                    }
+                                    None => Err("no wallpaper is shown there".to_owned()),
+                                };
+                                edited_scenes.push((sid, res.clone()));
+                                res
+                            }
+                        }
+                    };
+                    if let Err(why) = edit_res {
                         failure = failure.or(Some(why));
                         continue;
                     }
@@ -617,24 +815,59 @@ impl Daemon {
                 self.devices_dirty = true;
             }
             ["outputs", name, "wallpaper", "properties", rest @ ..] if rest.len() <= 1 => {
+                let ids = self.targets(Some(name))?;
                 let mut remembered = Vec::new();
-                for id in self.targets(Some(name))? {
+                let mut reset_scenes: Vec<u64> = Vec::new();
+                for &id in &ids {
+                    self.fork_shared_scene_if_needed(id, &ids)?;
                     let Some(slot) = self.slots.get_mut(&id) else { continue };
-                    let Some(wallpaper) = &mut slot.wallpaper else { continue };
-                    let defaults: Vec<(String, Value)> = wallpaper
-                        .project()
-                        .properties
-                        .iter()
-                        .map(|p| (p.name.clone(), p.default.clone()))
-                        .collect();
-                    for (property, default) in defaults
-                        .iter()
-                        .filter(|(property, _)| rest.first().is_none_or(|only| only == property))
-                    {
-                        if !default.is_null() {
-                            wallpaper.set_property(property, default);
+                    match &mut slot.media {
+                        SlotMedia::None => continue,
+                        SlotMedia::Video(wallpaper) => {
+                            let defaults: Vec<(String, Value)> = wallpaper
+                                .project()
+                                .properties
+                                .iter()
+                                .map(|p| (p.name.clone(), p.default.clone()))
+                                .collect();
+                            for (property, default) in defaults
+                                .iter()
+                                .filter(|(property, _)| rest.first().is_none_or(|only| only == property))
+                            {
+                                if !default.is_null() {
+                                    wallpaper.set_property(property, default);
+                                }
+                                slot.shown.properties.remove(property);
+                            }
                         }
-                        slot.shown.properties.remove(property);
+                        SlotMedia::Scene(sid) => {
+                            let sid = *sid;
+                            let Some(shared) = self.shared_scenes.get_mut(&sid) else { continue };
+                            let defaults: Vec<(String, Value)> = shared
+                                .wallpaper
+                                .project()
+                                .properties
+                                .iter()
+                                .map(|p| (p.name.clone(), p.default.clone()))
+                                .collect();
+                            let first_time = !reset_scenes.contains(&sid);
+                            if first_time {
+                                reset_scenes.push(sid);
+                                shared.idle_sleeping = false;
+                            }
+                            for (property, default) in defaults
+                                .iter()
+                                .filter(|(property, _)| rest.first().is_none_or(|only| only == property))
+                            {
+                                if first_time {
+                                    if !default.is_null() {
+                                        shared.wallpaper.set_property(property, default);
+                                    }
+                                    shared.properties.remove(property);
+                                }
+                                slot.shown.properties.remove(property);
+                            }
+                        }
                     }
                     slot.stale = true;
                     remembered.push(slot.shown.clone());
@@ -684,17 +917,70 @@ impl Daemon {
     /// Makes a changed setting take effect on what is running.
     fn settings_changed(&mut self, key: &str) {
         match key {
-            "volume" | "mute" => self.apply_sound(),
+            "volume" | "mute" => {
+                self.sound_dirty = true;
+                self.apply_sound();
+            }
             "fps" => {
                 for renderer in self.slots.values_mut().filter_map(|slot| slot.renderer.as_mut()) {
                     renderer.send(&obj! { "cmd" => "fps", "value" => self.settings.fps });
                 }
+                self.sync_engine_limits();
             }
             "fill" => {
                 for slot in self.slots.values_mut() {
                     slot.stale = true;
-                    if let Some(wallpaper) = &mut slot.wallpaper {
-                        wallpaper.set_fill(slot.shown.fill.unwrap_or(self.settings.fill));
+                    let effective = slot.shown.fill.unwrap_or(self.settings.fill);
+                    match &mut slot.media {
+                        SlotMedia::Scene(sid) => {
+                            if let Some(shared) = self.shared_scenes.get_mut(sid) {
+                                shared.wallpaper.set_fill(effective);
+                                shared.idle_sleeping = false;
+                            }
+                        }
+                        SlotMedia::Video(wallpaper) => wallpaper.set_fill(effective),
+                        SlotMedia::None => {}
+                    }
+                }
+            }
+            "renderer" => {
+                if self.settings.renderer != self.active_renderer {
+                    log::info!(
+                        "renderer set to \"{}\": restart the daemon for it to take effect (running \"{}\")",
+                        self.settings.renderer.name(),
+                        self.active_renderer.name()
+                    );
+                }
+            }
+            "render_scale" => {
+                for head in &mut self.display.heads {
+                    if let Some(sheet) = head.sheet.as_mut().filter(|s| s.is_configured()) {
+                        sheet.resized = true;
+                    }
+                }
+                self.retire_shared_shm();
+                self.sync_engine_limits();
+                self.redraw_all();
+            }
+            "texture_max_side" | "compress_textures" | "video_max_width" | "video_hardware" => {
+                self.sync_engine_limits();
+            }
+            "cpu_threads" => {
+                let threads = self.settings.effective_video_threads(self.active_renderer);
+                self.backend.set_video_threads(threads);
+                self.plugins.set_render_env(RenderEnv {
+                    cpu: self.active_renderer == Renderer::Cpu,
+                    cpu_threads: self.settings.cpu_threads,
+                });
+            }
+            "pause_vram" => {
+                if self.settings.pause_vram {
+                    let now = Instant::now();
+                    for slot in self.slots.values_mut() {
+                        if slot.paused && slot.paused_since.is_none() {
+                            slot.paused_since = Some(now);
+                            slot.pause_tier = slot.pause_tier.max(1);
+                        }
                     }
                 }
             }
@@ -702,14 +988,18 @@ impl Daemon {
                 // A surface's layer and input region are set when it is made: make them anew.
                 let ids: Vec<u32> = self.display.heads.iter().map(|head| head.id).collect();
                 for id in ids {
+                    self.backend.invalidate_surface(id);
+                    self.detach_shared_shm_head(id);
                     if let Some(head) = self.display.heads.iter_mut().find(|head| head.id == id) {
                         head.sheet = None;
                     }
                     self.display.cover(id, self.settings.layer, self.settings.passthrough);
                     if let Some(slot) = self.slots.get_mut(&id) {
                         slot.stale = true;
+                        slot.last_shared_frame = (0, 0);
                     }
                 }
+                self.prune_shared_shm();
             }
             _ => {}
         }
@@ -720,6 +1010,9 @@ impl Daemon {
     fn redraw_all(&mut self) {
         for slot in self.slots.values_mut() {
             slot.stale = true;
+        }
+        for shared in self.shared_scenes.values_mut() {
+            shared.idle_sleeping = false;
         }
     }
 
@@ -735,7 +1028,7 @@ impl Daemon {
         size: Option<(u32, u32)>,
         raw: bool,
     ) -> Result<wepaper_ipc::Framing, String> {
-        use wepaper_engine::gpu::{Target, TextureFormat};
+        use wepaper_engine::gpu::TextureFormat;
         let id = *self.targets(output)?.first().ok_or("there are no outputs")?;
         let size = size.unwrap_or_else(|| {
             let viewport = self.viewport(id);
@@ -744,22 +1037,25 @@ impl Daemon {
         // A device has no pointer: its wallpaper sees it in the middle.
         let pointer =
             self.display.heads.iter().find(|head| head.id == id).map_or([0.5, 0.5], |head| head.pointer);
-        let device = self.devices.iter().any(|device| device.id == id);
+        let is_device = self.devices.iter().any(|device| device.id == id);
         let stage_file = self.socket.with_file_name(format!("stage-{id}.rgba"));
         let fill = self.slots.get(&id).and_then(|slot| slot.shown.fill).unwrap_or(self.settings.fill);
-        let slot = self.slots.get_mut(&id).ok_or("the output is gone")?;
+        let (own, clock, has_renderer, has_media) = {
+            let slot = self.slots.get(&id).ok_or("the output is gone")?;
+            (slot.shown.look, slot.clock, slot.renderer.is_some(), slot.media.is_some())
+        };
+
         // A device a plugin draws for (a web page): the plugin writes its page while
         // snapshots are asked for, and the snapshot is cut from it as the plugin cuts
         // the device's frames.
-        if slot.wallpaper.is_none()
-            && device
-            && let Some(renderer) = &mut slot.renderer
-        {
-            if slot.stage.is_none() {
+        if !has_media && is_device && has_renderer {
+            let slot = self.slots.get_mut(&id).ok_or("the output is gone")?;
+            if slot.stage.is_none()
+                && let Some(renderer) = &mut slot.renderer
+            {
                 renderer.send(&obj! { "cmd" => "stage", "file" => stage_file.to_string_lossy().as_ref() });
             }
-            slot.stage =
-                Some((stage_file.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3)));
+            slot.stage = Some((stage_file.clone(), Instant::now() + Duration::from_secs(3)));
             let drawn = look.unwrap_or_else(|| slot.shown.look.framing());
             let page =
                 std::fs::read(&stage_file).map_err(|_| "the page has not been drawn for a snapshot yet")?;
@@ -769,27 +1065,83 @@ impl Daemon {
             if width == 0 || height == 0 || page.len() != 8 + width as usize * height as usize * 4 {
                 return Err("the page written for a snapshot is broken".to_owned());
             }
-            let fit = wepaper_ipc::Fit::from_name(fill.name()).unwrap_or_default();
+            let fit = fill_to_fit(fill);
             let rgba = wepaper_ipc::Cut::new((width, height), size, fit, drawn).apply(&page[8..]);
             write_snapshot(file, size, &rgba, raw)?;
             return Ok(drawn);
         }
-        let wallpaper = slot.wallpaper.as_mut().ok_or("no wallpaper is shown there")?;
-        let frame =
-            Target::new(self.engine.gl(), size.0, size.1, TextureFormat::Rgba8).map_err(|e| e.to_string())?;
+
+        if !has_media {
+            return Err("no wallpaper is shown there".to_owned());
+        }
+        let drawn = look.map_or(own, |framing| own.framed(framing));
+
+        // Pure Zero-VRAM CPU snapshot path for software videos (never initializes Mesa GL!).
+        if self.active_renderer == Renderer::Cpu
+            && let Some(SlotMedia::Video(Wallpaper::Video(video))) =
+                self.slots.get_mut(&id).map(|s| &mut s.media)
+        {
+            let _ = video.poll_cpu(true);
+            let stream = video.stream().clone();
+            let stream_ref = stream.borrow();
+            let cpu_frame = stream_ref.cpu_frame().ok_or("the video has not produced a frame yet")?;
+            let Backend::Cpu { scratch_rgba, .. } = &mut self.backend else {
+                return Err("unexpected backend".to_owned());
+            };
+            let framing = super::look_framing(&drawn);
+            wepaper_ipc::Cut::new(cpu_frame.size(), size, fill_to_fit(fill), framing)
+                .apply_bgr0_to_rgba_strided(cpu_frame.bytes(), cpu_frame.stride(), scratch_rgba);
+            if drawn.flip {
+                super::look::mirror_rows(scratch_rgba, size.0 as usize);
+            }
+            write_snapshot(file, size, scratch_rgba, raw)?;
+            return Ok(drawn.framing());
+        }
+
+        // GL snapshot path (GPU mode, or CPU scene via Mesa software GL).
+        let Some(gl) = self.backend.gl_mut() else {
+            return Err("no renderer available for snapshot".to_owned());
+        };
+        gl.make_current_surfaceless()?;
+        let frame = gl.engine.pool().take(size.0, size.1, TextureFormat::Rgba8).map_err(|e| e.to_string())?;
         frame.clear([0.0, 0.0, 0.0, 1.0]);
+        let scene_clock = match self.slots.get(&id).map(|s| &s.media) {
+            Some(SlotMedia::Scene(sid)) => self.shared_scenes.get(sid).map_or(clock, |s| s.clock),
+            _ => clock,
+        };
         let input = wepaper_engine::scene::FrameInput {
-            time: slot.clock,
+            time: scene_clock,
             pointer,
             pointer_down: false,
             daytime: daytime(),
         };
-        let own = slot.shown.look;
-        let drawn = look.map_or(own, |framing| own.framed(framing));
-        wallpaper.set_frame(drawn.frame());
-        wallpaper.draw(&mut self.engine, &input, Some(frame.framebuffer()), size, true);
-        wallpaper.set_frame(own.frame());
+        match self.slots.get_mut(&id).map(|s| &mut s.media) {
+            Some(SlotMedia::Scene(sid)) => {
+                if let Some(shared) = self.shared_scenes.get_mut(sid) {
+                    shared.wallpaper.set_fill(fill);
+                    shared.wallpaper.set_frame(drawn.frame());
+                    shared.wallpaper.draw_stepped(
+                        &mut gl.engine,
+                        &input,
+                        Some(frame.framebuffer()),
+                        size,
+                        true,
+                    );
+                    shared.wallpaper.set_frame(own.frame());
+                }
+            }
+            Some(SlotMedia::Video(wallpaper)) => {
+                wallpaper.set_frame(drawn.frame());
+                wallpaper.draw(&mut gl.engine, &input, Some(frame.framebuffer()), size, true);
+                wallpaper.set_frame(own.frame());
+            }
+            _ => {
+                gl.engine.pool().give(frame);
+                return Err("no wallpaper is shown there".to_owned());
+            }
+        }
         let mut rgba = frame.read_rgba();
+        gl.engine.pool().give(frame);
         if drawn.flip {
             super::look::mirror_rows(&mut rgba, size.0 as usize);
         }
@@ -820,7 +1172,7 @@ fn write_snapshot(file: &Path, size: (u32, u32), rgba: &[u8], raw: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::asks_heap;
+    use super::{asks_heap, daytime};
 
     #[test]
     fn the_heap_is_counted_for_who_asks_for_it_only() {
@@ -832,5 +1184,13 @@ mod tests {
         {
             assert!(!asks_heap(path), "{path:?}");
         }
+    }
+
+    #[test]
+    fn cached_daytime_stays_in_unit_range() {
+        let a = daytime();
+        let b = daytime();
+        assert!((0.0..1.0).contains(&a), "a={a}");
+        assert!((0.0..1.0).contains(&b), "b={b}");
     }
 }

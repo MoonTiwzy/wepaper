@@ -126,6 +126,82 @@ pub(crate) struct Binding {
     pub(crate) slot: Slot,
 }
 
+/// Up to four floats inline, spilling to the heap only for wider shader constants.
+#[derive(Debug, Clone)]
+pub(crate) enum SmallFloats {
+    Inline([f32; 4], u8),
+    Heap(Vec<f32>),
+}
+
+impl SmallFloats {
+    pub(crate) fn from_slice(slice: &[f32]) -> Self {
+        if slice.len() <= 4 {
+            let mut data = [0.0; 4];
+            data[..slice.len()].copy_from_slice(slice);
+            Self::Inline(data, slice.len() as u8)
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    pub(crate) fn from_vec(vec: Vec<f32>) -> Self {
+        if vec.len() <= 4 { Self::from_slice(&vec) } else { Self::Heap(vec) }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline(data, len) => &data[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [f32] {
+        match self {
+            Self::Inline(data, len) => &mut data[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize, fill: f32) {
+        match self {
+            Self::Inline(data, len) if new_len <= 4 => {
+                let old = usize::from(*len);
+                if new_len > old {
+                    data[old..new_len].fill(fill);
+                }
+                *len = new_len as u8;
+            }
+            Self::Inline(data, len) => {
+                let mut vec = Vec::with_capacity(new_len);
+                vec.extend_from_slice(&data[..usize::from(*len)]);
+                vec.resize(new_len, fill);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.resize(new_len, fill),
+        }
+    }
+}
+
+impl std::ops::Deref for SmallFloats {
+    type Target = [f32];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for SmallFloats {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for SmallFloats {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// A keyframe animation playing on a slot.
 #[derive(Debug, Clone)]
 pub(crate) struct Playing {
@@ -133,7 +209,7 @@ pub(crate) struct Playing {
     pub(crate) slot: Slot,
     /// The value written in the document: what the curves offset when they are
     /// relative, and what the components without a curve keep.
-    pub(crate) base: Vec<f32>,
+    pub(crate) base: SmallFloats,
     /// The layer the value belongs to.
     pub(crate) layer: usize,
     /// The effect of that layer it belongs to, when it is an effect's.
@@ -184,12 +260,14 @@ pub(crate) struct Bindings {
     pub(crate) lights: usize,
     /// Whether the scene is drawn in a high dynamic range: every pass is compiled for it.
     pub(crate) hdr: bool,
+    /// Reusable buffer for sampling animation curves each frame.
+    sample: Vec<f32>,
 }
 
 /// A change a property made, for the scene to apply.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Change {
-    Floats(Slot, Vec<f32>),
+    Floats(Slot, SmallFloats),
     Flag(Slot, bool),
     Text(Slot, String),
 }
@@ -223,8 +301,11 @@ impl Bindings {
         }
         if let Some(animation) = &value.animation {
             let base = match slot {
-                Slot::Value(index) => self.values.get(index).cloned().unwrap_or_default(),
-                _ => value.value.as_floats(),
+                Slot::Value(index) => self
+                    .values
+                    .get(index)
+                    .map_or_else(|| SmallFloats::from_slice(&[]), |v| SmallFloats::from_slice(v)),
+                _ => SmallFloats::from_vec(value.value.as_floats()),
             };
             let running = !animation.start_paused;
             self.animations.push(Playing {
@@ -283,6 +364,11 @@ impl Bindings {
         }
     }
 
+    /// Whether any keyframe animation is running or waiting to flush its value.
+    pub(crate) fn has_active_animations(&self) -> bool {
+        self.animations.iter().any(|playing| playing.running || playing.stale)
+    }
+
     /// Plays the animations on by `seconds`: what they changed goes to `changes`, and
     /// the events their timelines passed to `events`, as the animation's place in
     /// the table, the event's name and its frame.
@@ -292,7 +378,7 @@ impl Bindings {
         changes: &mut Vec<Change>,
         events: &mut Vec<(usize, String, f32)>,
     ) {
-        let mut sample = Vec::new();
+        let sample = &mut self.sample;
         for (index, playing) in self.animations.iter_mut().enumerate() {
             if !playing.running && !playing.stale {
                 continue;
@@ -319,10 +405,10 @@ impl Bindings {
                     .events_between(before, playing.played)
                     .map(|(frame, name)| (index, name.clone(), *frame)),
             );
-            animation.sample(animation.frame_at(playing.played), &mut sample);
+            animation.sample(animation.frame_at(playing.played), sample);
             let mut value = playing.base.clone();
             value.resize(value.len().max(sample.len()), 0.0);
-            for (component, curve) in value.iter_mut().zip(&sample) {
+            for (component, curve) in value.iter_mut().zip(sample.iter()) {
                 *component = if animation.relative { *component + curve } else { *curve };
             }
             changes.push(match playing.slot {
@@ -350,13 +436,14 @@ impl Bindings {
                             other => String::from_doc(other)?,
                         },
                     ),
-                    Slot::Value(index) => {
-                        Change::Floats(binding.slot, value_floats(value, self.values.get(index)?.len()))
-                    }
+                    Slot::Value(index) => Change::Floats(
+                        binding.slot,
+                        SmallFloats::from_vec(value_floats(value, self.values.get(index)?.len())),
+                    ),
                     Slot::LayerAlpha(_) | Slot::LayerVolume(_) | Slot::Puppet(..) => {
-                        Change::Floats(binding.slot, value_floats(value, 1))
+                        Change::Floats(binding.slot, SmallFloats::from_vec(value_floats(value, 1)))
                     }
-                    _ => Change::Floats(binding.slot, value_floats(value, 3)),
+                    _ => Change::Floats(binding.slot, SmallFloats::from_vec(value_floats(value, 3))),
                 })
             })
             .collect()
@@ -405,8 +492,8 @@ mod tests {
         assert_eq!(
             changes,
             [
-                Change::Floats(Slot::Value(slot), vec![1.0, 0.5, 0.0]),
-                Change::Floats(Slot::LayerColor(4), vec![1.0, 0.5, 0.0])
+                Change::Floats(Slot::Value(slot), SmallFloats::from_slice(&[1.0, 0.5, 0.0])),
+                Change::Floats(Slot::LayerColor(4), SmallFloats::from_slice(&[1.0, 0.5, 0.0]))
             ]
         );
         assert!(bindings.changes("unknown", &Value::from(1)).is_empty());
@@ -426,13 +513,22 @@ mod tests {
         // The first frame shows where the animation starts, whatever time has passed.
         let mut events = Vec::new();
         bindings.animate(0.3, &mut changes, &mut events);
-        assert_eq!(changes, [Change::Floats(Slot::LayerOrigin(2), vec![10.0, 21.0, 0.0])]);
+        assert_eq!(
+            changes,
+            [Change::Floats(Slot::LayerOrigin(2), SmallFloats::from_slice(&[10.0, 21.0, 0.0]))]
+        );
         changes.clear();
         bindings.animate(0.5, &mut changes, &mut events);
-        assert_eq!(changes, [Change::Floats(Slot::LayerOrigin(2), vec![12.5, 21.0, 0.0])]);
+        assert_eq!(
+            changes,
+            [Change::Floats(Slot::LayerOrigin(2), SmallFloats::from_slice(&[12.5, 21.0, 0.0]))]
+        );
         changes.clear();
         bindings.animate(5.0, &mut changes, &mut events);
-        assert_eq!(changes, [Change::Floats(Slot::LayerOrigin(2), vec![15.0, 21.0, 0.0])]);
+        assert_eq!(
+            changes,
+            [Change::Floats(Slot::LayerOrigin(2), SmallFloats::from_slice(&[15.0, 21.0, 0.0]))]
+        );
         changes.clear();
         bindings.animate(1.0, &mut changes, &mut events);
         assert!(changes.is_empty(), "a finished animation changes nothing more");
@@ -451,7 +547,7 @@ mod tests {
         let (mut changes, mut events) = (Vec::new(), Vec::new());
         bindings.animate(0.5, &mut changes, &mut events);
         bindings.animate(0.5, &mut changes, &mut events);
-        assert_eq!(changes, [Change::Floats(Slot::LayerAlpha(0), vec![0.0])]);
+        assert_eq!(changes, [Change::Floats(Slot::LayerAlpha(0), SmallFloats::from_slice(&[0.0]))]);
     }
 
     #[test]
@@ -502,5 +598,19 @@ mod tests {
         );
         assert!(holds(&Value::from("b"), Some("b")) && !holds(&Value::from("a"), Some("b")));
         assert!(holds(&Value::from(true), Some("1")) && holds(&Value::from(false), Some("0")));
+    }
+
+    #[test]
+    fn small_floats_stay_inline_up_to_four_and_spill_for_wider() {
+        let mut s = SmallFloats::from_slice(&[1.0, 2.0]);
+        assert!(matches!(s, SmallFloats::Inline(_, 2)));
+        assert_eq!(&*s, &[1.0, 2.0]);
+        s.resize(4, 9.0);
+        assert!(matches!(s, SmallFloats::Inline(_, 4)));
+        assert_eq!(&*s, &[1.0, 2.0, 9.0, 9.0]);
+        s.resize(6, 0.5);
+        assert!(matches!(s, SmallFloats::Heap(_)));
+        assert_eq!(&*s, &[1.0, 2.0, 9.0, 9.0, 0.5, 0.5]);
+        assert_eq!(s, SmallFloats::from_vec(vec![1.0, 2.0, 9.0, 9.0, 0.5, 0.5]));
     }
 }

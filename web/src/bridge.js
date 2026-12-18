@@ -19,6 +19,13 @@
         clearInterval: window.clearInterval.bind(window),
     };
 
+    function clockNow() {
+        if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+            return performance.now();
+        }
+        return Date.now();
+    }
+
     const state = {
         // Every user property, in the listener's shape: {name: {value}}.
         user: {},
@@ -132,18 +139,27 @@
     // ---- Frames: one pump for every requestAnimationFrame of the page ----
     //
     // Holding the callbacks here is what makes pause and the frame cap real: a paused
-    // page asks the browser for no frames at all, and a capped one only runs its
-    // callbacks on the frames it is allowed.
+    // page asks the browser for no frames at all, and a capped one sleeps with a timer
+    // until the next frame is nearly due instead of waking on every skipped vblank.
 
     let frames = new Map();
     let running = null;
     let nextFrame = 1;
     let pumping = false;
+    let frameTimer = null;
     let lastFrame = -Infinity;
     // When the timer that stands in for the browser's frames last ran.
     let lastTimed = -Infinity;
 
-    function pump() {
+    function cancelFrameTimer() {
+        if (frameTimer !== null) {
+            native.clearTimeout(frameTimer);
+            frameTimer = null;
+            pumping = false;
+        }
+    }
+
+    function pump(delay) {
         if (!pumping && !state.paused && frames.size > 0) {
             pumping = true;
             if (state.unseen) {
@@ -151,11 +167,23 @@
                 // painted gets no animation frames. A timer gives them, at the cap
                 // (or sixty a second without one).
                 const interval = 1000 / (state.limit > 0 ? state.limit : 60);
-                const wait = Math.max(0, lastTimed + interval - performance.now());
-                native.setTimeout(function () {
-                    lastTimed = performance.now();
+                const wait = Math.max(0, lastTimed + interval - clockNow());
+                frameTimer = native.setTimeout(function () {
+                    frameTimer = null;
+                    lastTimed = clockNow();
                     tick(lastTimed);
                 }, wait);
+            } else if (typeof delay === 'number' && delay > 1) {
+                // Sleep until just before the next capped frame so high-refresh displays
+                // do not wake the web process on skipped vblanks.
+                frameTimer = native.setTimeout(function () {
+                    frameTimer = null;
+                    if (state.paused || frames.size === 0) {
+                        pumping = false;
+                        return;
+                    }
+                    native.requestFrame(tick);
+                }, delay);
             } else {
                 native.requestFrame(tick);
             }
@@ -167,18 +195,20 @@
         if (state.paused) {
             return;
         }
+        let nextDelay = 0;
         // The stand-in timer runs at the cap already.
         if (state.limit > 0 && !state.unseen) {
             const interval = 1000 / state.limit;
             const elapsed = now - lastFrame;
             // Two milliseconds of slack: display frames do not arrive on an exact grid.
             if (elapsed < interval - 2) {
-                pump();
+                pump(Math.max(0, interval - elapsed - 2));
                 return;
             }
             // Stepping by the interval, not to `now`, keeps the average at the cap when
             // the display's rate is not a multiple of it.
             lastFrame = elapsed > 2 * interval ? now : lastFrame + interval;
+            nextDelay = Math.max(0, lastFrame + interval - now - 2);
         }
         running = frames;
         frames = new Map();
@@ -190,7 +220,7 @@
             }
         }
         running = null;
-        pump();
+        pump(nextDelay);
     }
 
     window.requestAnimationFrame = function (callback) {
@@ -200,7 +230,10 @@
         const id = nextFrame;
         nextFrame += 1;
         frames.set(id, callback);
-        pump();
+        // While running a frame's callbacks, tick() schedules the next paced pump after the loop.
+        if (running === null) {
+            pump();
+        }
         return id;
     };
     window.webkitRequestAnimationFrame = window.requestAnimationFrame;
@@ -213,26 +246,47 @@
     };
     window.webkitCancelAnimationFrame = window.cancelAnimationFrame;
 
-    // ---- Timers: nothing of the page runs while paused ----
+    // ---- Timers: nothing of the page runs or wakes while paused ----
     //
-    // A timeout that comes due during a pause runs on resume; an interval skips its
-    // ticks. Handlers given as strings of code are left to the browser.
+    // Native timers are cancelled on freeze and re-armed on thaw so a paused page has
+    // zero timer wakeups. Timeouts that came due during a pause run on resume;
+    // intervals resume their cadence without catching up missed ticks.
 
-    const heldTimeouts = new Map();
+    let nextTimerId = 1000000;
+    const activeTimeouts = new Map();
+    const activeIntervals = new Map();
+
+    function armTimeout(id, entry) {
+        const remaining = Math.max(0, entry.due - clockNow());
+        entry.nativeId = native.setTimeout(function () {
+            entry.nativeId = null;
+            if (!activeTimeouts.has(id) || state.paused) {
+                return;
+            }
+            activeTimeouts.delete(id);
+            entry.handler.apply(window, entry.values);
+        }, remaining);
+    }
+
+    function armInterval(id, entry) {
+        entry.nativeId = native.setInterval(function () {
+            if (!state.paused && activeIntervals.has(id)) {
+                entry.handler.apply(window, entry.values);
+            }
+        }, entry.delay);
+    }
 
     window.setTimeout = function (handler, delay, ...values) {
         if (typeof handler !== 'function') {
             return native.setTimeout(handler, delay, ...values);
         }
-        const id = native.setTimeout(function () {
-            if (state.paused) {
-                heldTimeouts.set(id, function () {
-                    handler.apply(window, values);
-                });
-            } else {
-                handler.apply(window, values);
-            }
-        }, delay);
+        const ms = Math.max(0, Number(delay) || 0);
+        const id = nextTimerId++;
+        const entry = { handler, values, due: clockNow() + ms, nativeId: null };
+        activeTimeouts.set(id, entry);
+        if (!state.paused) {
+            armTimeout(id, entry);
+        }
         return id;
     };
 
@@ -240,29 +294,82 @@
         if (typeof handler !== 'function') {
             return native.setInterval(handler, delay, ...values);
         }
-        return native.setInterval(function () {
-            if (!state.paused) {
-                handler.apply(window, values);
-            }
-        }, delay);
+        const ms = Math.max(0, Number(delay) || 0);
+        const id = nextTimerId++;
+        const entry = { handler, delay: ms, values, nativeId: null };
+        activeIntervals.set(id, entry);
+        if (!state.paused) {
+            armInterval(id, entry);
+        }
+        return id;
     };
+
+    function clearTrackedTimer(id) {
+        const timeout = activeTimeouts.get(id);
+        if (timeout) {
+            if (timeout.nativeId !== null) {
+                native.clearTimeout(timeout.nativeId);
+            }
+            activeTimeouts.delete(id);
+            return true;
+        }
+        const interval = activeIntervals.get(id);
+        if (interval) {
+            if (interval.nativeId !== null) {
+                native.clearInterval(interval.nativeId);
+            }
+            activeIntervals.delete(id);
+            return true;
+        }
+        return false;
+    }
 
     // Browsers accept either function for either kind of timer.
     window.clearTimeout = function (id) {
-        heldTimeouts.delete(id);
-        native.clearTimeout(id);
+        if (!clearTrackedTimer(id)) {
+            native.clearTimeout(id);
+        }
     };
     window.clearInterval = function (id) {
-        heldTimeouts.delete(id);
-        native.clearInterval(id);
+        if (!clearTrackedTimer(id)) {
+            native.clearInterval(id);
+        }
     };
 
-    function releaseTimeouts() {
-        const due = Array.from(heldTimeouts.values());
-        heldTimeouts.clear();
-        for (const run of due) {
+    function freezeTimers() {
+        for (const entry of activeTimeouts.values()) {
+            if (entry.nativeId !== null) {
+                native.clearTimeout(entry.nativeId);
+                entry.nativeId = null;
+            }
+        }
+        for (const entry of activeIntervals.values()) {
+            if (entry.nativeId !== null) {
+                native.clearInterval(entry.nativeId);
+                entry.nativeId = null;
+            }
+        }
+    }
+
+    function thawTimers() {
+        const now = clockNow();
+        const due = [];
+        for (const [id, entry] of Array.from(activeTimeouts.entries())) {
+            if (entry.due <= now) {
+                activeTimeouts.delete(id);
+                due.push(entry);
+            } else if (entry.nativeId === null) {
+                armTimeout(id, entry);
+            }
+        }
+        for (const [id, entry] of activeIntervals.entries()) {
+            if (entry.nativeId === null) {
+                armInterval(id, entry);
+            }
+        }
+        for (const entry of due) {
             try {
-                run();
+                entry.handler.apply(window, entry.values);
             } catch (error) {
                 rethrow(error);
             }
@@ -405,8 +512,38 @@
     const PAUSE_STYLE = 'wepaper-paused';
     let stoppedMedia = [];
     let stoppedContexts = [];
+    let stoppedAnimations = [];
+    let stoppedSvgs = [];
+
+    // Let modern pages and WebGL/Canvas libraries suspend cleanly on visibilitychange.
+    try {
+        Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            get() {
+                return state.paused;
+            },
+        });
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get() {
+                return state.paused ? 'hidden' : 'visible';
+            },
+        });
+    } catch (_) {
+        // Non-configurable in some environments; leave native values intact.
+    }
+
+    function dispatchVisibility() {
+        if (typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+            try {
+                document.dispatchEvent(new Event('visibilitychange'));
+            } catch (_) {}
+        }
+    }
 
     function freeze() {
+        cancelFrameTimer();
+        freezeTimers();
         eachMediaElement(function (element) {
             if (!element.paused && !element.ended) {
                 stoppedMedia.push(element);
@@ -419,12 +556,35 @@
                 context.suspend().catch(function () {});
             }
         }
+        if (typeof document.getAnimations === 'function') {
+            try {
+                for (const animation of document.getAnimations()) {
+                    if (animation.playState === 'running') {
+                        stoppedAnimations.push(animation);
+                        animation.pause();
+                    }
+                }
+            } catch (_) {}
+        }
+        if (typeof document.querySelectorAll === 'function') {
+            for (const svg of document.querySelectorAll('svg')) {
+                if (typeof svg.pauseAnimations === 'function') {
+                    try {
+                        if (typeof svg.animationsPaused !== 'function' || !svg.animationsPaused()) {
+                            stoppedSvgs.push(svg);
+                            svg.pauseAnimations();
+                        }
+                    } catch (_) {}
+                }
+            }
+        }
         if (document.documentElement && !document.getElementById(PAUSE_STYLE)) {
             const style = document.createElement('style');
             style.id = PAUSE_STYLE;
             style.textContent = '*, *::before, *::after { animation-play-state: paused !important; }';
             document.documentElement.appendChild(style);
         }
+        dispatchVisibility();
     }
 
     function thaw() {
@@ -432,6 +592,20 @@
         if (style) {
             style.remove();
         }
+        for (const svg of stoppedSvgs) {
+            if (typeof svg.unpauseAnimations === 'function') {
+                try {
+                    svg.unpauseAnimations();
+                } catch (_) {}
+            }
+        }
+        stoppedSvgs = [];
+        for (const animation of stoppedAnimations) {
+            try {
+                animation.play();
+            } catch (_) {}
+        }
+        stoppedAnimations = [];
         for (const context of stoppedContexts) {
             context.resume().catch(function () {});
         }
@@ -443,8 +617,9 @@
             }
         }
         stoppedMedia = [];
+        dispatchVisibility();
         call('setPaused', false);
-        releaseTimeouts();
+        thawTimers();
         pump();
     }
 
@@ -454,7 +629,15 @@
         }
         state.paused = paused;
         if (!state.loaded) {
-            // The page will learn it with the rest of the state once it has loaded.
+            // Keep rAF and timers in sync before window.load so pre-load pause/unpause
+            // transitions neither leave timers ticking while paused nor freeze the page on resume.
+            if (paused) {
+                cancelFrameTimer();
+                freezeTimers();
+            } else {
+                thawTimers();
+                pump();
+            }
             return;
         }
         if (paused) {
@@ -545,6 +728,13 @@
                 state.volume = message.volume;
                 state.paused = message.paused;
                 state.unseen = message.unseen === true;
+                if (state.paused) {
+                    cancelFrameTimer();
+                    freezeTimers();
+                } else {
+                    thawTimers();
+                    pump();
+                }
                 // The page's scripts may have run already and started their sound at
                 // the volume nobody had told yet.
                 applyVolume();
@@ -561,6 +751,8 @@
                 state.fps = message.fps;
                 state.limit = message.limit;
                 lastFrame = -Infinity;
+                cancelFrameTimer();
+                pump();
                 if (owed.general) {
                     settle();
                 } else {

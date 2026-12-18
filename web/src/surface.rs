@@ -114,11 +114,29 @@ pub fn create(options: &SurfaceOptions, content: &impl IsA<gtk::Widget>) -> gtk:
     window
 }
 
+/// Marks `window`'s Wayland surface fully opaque and keeps the region updated on resize,
+/// so the compositor skips blending behind the wallpaper.
+fn mark_opaque(window: &gtk::Window) {
+    let apply = |surface: &gdk::Surface, width: i32, height: i32| {
+        if width > 0 && height > 0 {
+            let rect = cairo::RectangleInt::new(0, 0, width, height);
+            surface.set_opaque_region(Some(&cairo::Region::create_rectangle(&rect)));
+        }
+    };
+    if let Some(surface) = window.surface() {
+        apply(&surface, surface.width(), surface.height());
+        surface.connect_layout(move |surface, width, height| {
+            apply(surface, width, height);
+        });
+    }
+}
+
 /// Brings a window made by [`create`] into view over `lasts`, slow at both ends, and
 /// calls `shown` when all of it is there.
 pub fn reveal(window: &gtk::Window, lasts: std::time::Duration, shown: impl Fn() + 'static) {
     if lasts.is_zero() {
         window.set_opacity(1.0);
+        mark_opaque(window);
         return shown();
     }
     let window = window.clone();
@@ -129,6 +147,7 @@ pub fn reveal(window: &gtk::Window, lasts: std::time::Duration, shown: impl Fn()
         if t < 1.0 {
             return gtk::glib::ControlFlow::Continue;
         }
+        mark_opaque(&window);
         shown();
         gtk::glib::ControlFlow::Break
     });

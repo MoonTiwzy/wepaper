@@ -89,6 +89,7 @@ function page(init = {}, early = null) {
     }
 
     const window = {
+        performance: { now: () => now },
         requestAnimationFrame(callback) {
             displayFrames.push(callback);
             return displayFrames.length;
@@ -143,6 +144,7 @@ function page(init = {}, early = null) {
         errors,
         send,
         HTMLMediaElement,
+        activeNativeTimers: () => timers.size,
         // Moves the clock, running the timers that come due, in order.
         advance(milliseconds) {
             const until = now + milliseconds;
@@ -174,11 +176,19 @@ function page(init = {}, early = null) {
             due.forEach((callback) => callback(timestamp));
             return due.length > 0;
         },
-        // Runs the display at `hertz` for `seconds`.
+        // Runs the display at `hertz` for `seconds`, returning how many vblanks had a pending rAF.
         display(hertz, seconds, from = 0) {
+            let requested = 0;
             for (let frame = 0; frame < hertz * seconds; frame += 1) {
-                this.displayFrame(from + (frame * 1000) / hertz);
+                const timestamp = from + (frame * 1000) / hertz;
+                if (timestamp > now) {
+                    this.advance(timestamp - now);
+                }
+                if (this.displayFrame(timestamp)) {
+                    requested += 1;
+                }
             }
+            return requested;
         },
         load() {
             (listeners.load || []).forEach((handler) => handler());
@@ -653,6 +663,92 @@ const tests = {
         const first = p.window.wepaperBridge;
         vm.runInContext(SOURCE, p.window);
         assert.strictEqual(p.window.wepaperBridge, first);
+    },
+
+    'a frame cap does not wake the compositor on skipped high-refresh vblanks'() {
+        const p = page({ fps: 30, limit: 30 });
+        let count = 0;
+        const loop = () => {
+            count += 1;
+            p.window.requestAnimationFrame(loop);
+        };
+        p.window.requestAnimationFrame(loop);
+        // 200 Hz display capped to 30 fps for 2 seconds (400 vblanks, ~60 drawn frames).
+        const requested = p.display(200, 2);
+        assert.ok(count >= 58 && count <= 62, `expected ~60 callbacks, got ${count}`);
+        assert.ok(requested <= 75, `expected timeout pacing to request ~1 vblank/frame, got ${requested}/400`);
+    },
+
+    'pausing clears native timers and intervals so a paused page has zero wakeups'() {
+        const p = page();
+        p.load();
+        let intervalTicks = 0;
+        let timeoutFired = false;
+        p.window.setInterval(() => {
+            intervalTicks += 1;
+        }, 50);
+        p.window.setTimeout(() => {
+            timeoutFired = true;
+        }, 500);
+        assert.strictEqual(p.activeNativeTimers(), 2);
+        p.send({ type: 'paused', value: true });
+        assert.strictEqual(p.activeNativeTimers(), 0, 'all native timers cancelled while paused');
+        assert.strictEqual(p.window.document.hidden, true);
+        assert.strictEqual(p.window.document.visibilityState, 'hidden');
+        p.advance(200);
+        assert.strictEqual(intervalTicks, 0);
+        assert.strictEqual(timeoutFired, false);
+        p.send({ type: 'paused', value: false });
+        assert.strictEqual(p.window.document.hidden, false);
+        assert.strictEqual(p.window.document.visibilityState, 'visible');
+        assert.strictEqual(p.activeNativeTimers(), 2, 'remaining timeout and interval re-armed');
+        p.advance(250);
+        assert.strictEqual(timeoutFired, false, 'timeout waited for remaining 300ms');
+        p.advance(60);
+        assert.strictEqual(timeoutFired, true);
+        assert.ok(intervalTicks >= 6);
+    },
+
+    'pre-load pause and resume transitions keep timers and rAF in sync'() {
+        // Case 1: starts paused, scripts register rAF + timers before load, resumed before load.
+        const p1 = page({ paused: true });
+        let frames = 0;
+        let ticks = 0;
+        let ranTimeout = false;
+        p1.window.requestAnimationFrame(() => {
+            frames += 1;
+        });
+        p1.window.setInterval(() => {
+            ticks += 1;
+        }, 50);
+        p1.window.setTimeout(() => {
+            ranTimeout = true;
+        }, 40);
+        assert.strictEqual(p1.activeNativeTimers(), 0);
+        assert.strictEqual(p1.displayFrame(16), false);
+        p1.send({ type: 'paused', value: false });
+        p1.load();
+        assert.strictEqual(p1.displayFrame(32), true);
+        assert.strictEqual(frames, 1);
+        p1.advance(110);
+        assert.strictEqual(ranTimeout, true);
+        assert.strictEqual(ticks, 2);
+
+        // Case 2: starts running, script registers timer before load, paused before load.
+        const p2 = page({ paused: false });
+        let earlyTicks = 0;
+        p2.window.setInterval(() => {
+            earlyTicks += 1;
+        }, 50);
+        assert.strictEqual(p2.activeNativeTimers(), 1);
+        p2.send({ type: 'paused', value: true });
+        assert.strictEqual(p2.activeNativeTimers(), 0);
+        p2.advance(200);
+        assert.strictEqual(earlyTicks, 0);
+        p2.load();
+        p2.send({ type: 'paused', value: false });
+        p2.advance(110);
+        assert.strictEqual(earlyTicks, 2);
     },
 };
 

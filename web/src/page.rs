@@ -15,34 +15,86 @@ use gtk4 as gtk;
 use gtk::{gdk, glib};
 use webkit6::prelude::*;
 use webkit6::{
-    AutoplayPolicy, CacheModel, HardwareAccelerationPolicy, LoadEvent, NavigationPolicyDecision,
-    NavigationType, NetworkError, NetworkSession, PolicyDecisionType, PolicyError, ResponsePolicyDecision,
-    Settings, UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
-    WebView, WebsitePolicies,
+    AutoplayPolicy, CacheModel, HardwareAccelerationPolicy, LoadEvent, MemoryPressureSettings,
+    NavigationPolicyDecision, NavigationType, NetworkError, NetworkSession, PolicyDecisionType, PolicyError,
+    ResponsePolicyDecision, Settings, UserContentInjectedFrames, UserContentManager, UserScript,
+    UserScriptInjectionTime, WebContext, WebView, WebsitePolicies,
 };
 
 use crate::bridge::{self, FromPage, PageState};
 use crate::log;
 
+/// Locates Mesa's GLVND EGL vendor manifest if installed, so software mode can pin GLVND
+/// away from hardware GPU drivers.
+fn mesa_egl_vendor() -> Option<String> {
+    for dir in [
+        "/usr/share/glvnd/egl_vendor.d",
+        "/etc/glvnd/egl_vendor.d",
+        "/run/opengl-driver/share/glvnd/egl_vendor.d",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".json") && name.to_ascii_lowercase().contains("mesa"))
+            })
+            .collect();
+        matches.sort();
+        if let Some(first) = matches.first() {
+            return Some(first.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Sets what WebKit and GTK read from the environment, where the daemon has not set it.
 ///
-/// Has to be the first thing `main` does: the environment may only be written while
-/// no other thread exists.
-pub fn prepare_environment() {
-    let mut defaults = vec![
+/// Must be called before GTK starts and before any thread is spawned.
+pub fn prepare_environment(cpu: bool, threads: Option<u32>) {
+    let mut defaults: Vec<(&str, String)> = vec![
         // A wallpaper is not something a screen reader walks; no accessibility bus.
-        ("GTK_A11Y", "none"),
+        ("GTK_A11Y", "none".to_owned()),
     ];
-    // With NVIDIA's driver, WebKit's OpenGL video sink shows every <video> as a flat
-    // green rectangle (seen with WebKitGTK 2.54 on driver 615). Without the sink frames
-    // are converted on the CPU, which costs a little and is always right.
-    if Path::new("/sys/module/nvidia_drm").exists() {
-        defaults.push(("WEBKIT_GST_DISABLE_GL_SINK", "1"));
+    if cpu {
+        let count = threads.filter(|n| *n > 0).unwrap_or(2).clamp(1, 16).to_string();
+        // Force GTK4 onto pure Cairo software rendering and disable GL/Vulkan/dmabuf probes.
+        defaults.push(("GSK_RENDERER", "cairo".to_owned()));
+        defaults.push(("GDK_DISABLE", "gl,vulkan,dmabuf".to_owned()));
+        // Force WebKitGTK 2.54 onto CPU painting and disable DMABUF/GPU compositing & GStreamer GL.
+        defaults.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1".to_owned()));
+        defaults.push(("WEBKIT_DISABLE_DMABUF_ATLAS", "1".to_owned()));
+        defaults.push(("WEBKIT_DISABLE_COMPOSITING_MODE", "1".to_owned()));
+        defaults.push(("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1".to_owned()));
+        defaults.push(("WEBKIT_SKIA_CPU_PAINTING_THREADS", count.clone()));
+        defaults.push(("WEBKIT_GST_DISABLE_GL_SINK", "1".to_owned()));
+        defaults.push(("WEBKIT_GST_DMABUF_SINK_DISABLED", "1".to_owned()));
+        // Belt-and-suspenders Mesa/Vulkan fence if any sub-library still probes EGL/VK.
+        if let Some(mesa) = mesa_egl_vendor() {
+            defaults.push(("__EGL_VENDOR_LIBRARY_FILENAMES", mesa));
+        }
+        defaults.push(("LIBGL_ALWAYS_SOFTWARE", "1".to_owned()));
+        defaults.push(("GALLIUM_DRIVER", "llvmpipe".to_owned()));
+        defaults.push(("LP_NUM_THREADS", count));
+        defaults.push(("VK_DRIVER_FILES", "/dev/null".to_owned()));
+        defaults.push(("VK_ICD_FILENAMES", "/dev/null".to_owned()));
+    } else {
+        // One GPU painting thread cuts per-thread Skia scratch VRAM in WebProcess.
+        defaults.push(("WEBKIT_SKIA_GPU_PAINTING_THREADS", "1".to_owned()));
+        // With NVIDIA's driver, WebKit's OpenGL video sink shows every <video> as a flat
+        // green rectangle (seen with WebKitGTK 2.54 on driver 615). Without the sink frames
+        // are converted on the CPU, which costs a little and is always right.
+        if Path::new("/sys/module/nvidia_drm").exists() {
+            defaults.push(("WEBKIT_GST_DISABLE_GL_SINK", "1".to_owned()));
+            defaults.push(("WEBKIT_GST_DMABUF_SINK_DISABLED", "1".to_owned()));
+        }
     }
     for (name, value) in defaults {
         if std::env::var_os(name).is_none() {
-            // SAFETY: called at the top of `main`, before GTK starts and before any
-            // thread is spawned, so nothing reads the environment concurrently.
+            // SAFETY: called at startup before GTK initialises and before any thread is
+            // spawned, so nothing reads the environment concurrently.
             unsafe { std::env::set_var(name, value) };
         }
     }
@@ -103,10 +155,19 @@ pub struct Page {
 
 impl Page {
     /// A view for the page at `location`; nothing is loaded yet. GTK has to be running.
-    pub fn new(location: Location) -> Self {
+    pub fn new(location: Location, cpu: bool) -> Self {
         let Location { dir, root, entry } = location;
 
-        let context = WebContext::new();
+        let mut pressure = MemoryPressureSettings::new();
+        pressure.set_memory_limit(if cpu { 256 } else { 384 });
+        // Raise strict threshold before conservative so `conservative < strict` holds at every step.
+        pressure.set_strict_threshold(0.75);
+        pressure.set_conservative_threshold(0.5);
+        pressure.set_kill_threshold(0.0);
+        pressure.set_poll_interval(10.0);
+        NetworkSession::set_memory_pressure_settings(&mut pressure);
+
+        let context = WebContext::builder().memory_pressure_settings(&pressure).build();
         // The smallest caches WebKit has: a wallpaper is one document that never navigates.
         context.set_cache_model(CacheModel::DocumentViewer);
         context.set_spell_checking_enabled(false);
@@ -123,7 +184,7 @@ impl Page {
             // Nothing on disk: several outputs run several of these processes, and
             // WebKit's storage is not made for two network processes in one directory.
             .network_session(&NetworkSession::new_ephemeral())
-            .settings(&settings())
+            .settings(&settings(cpu))
             .user_content_manager(&scripts)
             .website_policies(&policies)
             .build();
@@ -216,15 +277,23 @@ impl Page {
 
 /// The settings of a wallpaper's view: what a page needs to animate and sound, and
 /// nothing a browser has for people.
-fn settings() -> Settings {
+fn settings(cpu: bool) -> Settings {
     let settings = Settings::new();
     // Local files reading local files: the wallpaper's own scripts, data and textures.
     settings.set_allow_file_access_from_file_urls(true);
     settings.set_allow_universal_access_from_file_urls(true);
     settings.set_media_playback_requires_user_gesture(false);
-    settings.set_enable_webgl(true);
+    settings.set_enable_webgl(!cpu);
     settings.set_enable_webaudio(true);
-    settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+    if cpu {
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+        // Available since WebKitGTK 2.46; set via GObject property so older distros still build.
+        if settings.find_property("enable-2d-canvas-acceleration").is_some() {
+            settings.set_property("enable-2d-canvas-acceleration", false);
+        }
+    } else {
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+    }
     // stdout is the daemon's; the bridge reports page errors to the log instead.
     settings.set_enable_write_console_messages_to_stdout(false);
     // Memory and work a wallpaper has no use for.

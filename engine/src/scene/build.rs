@@ -1,6 +1,7 @@
 //! A scene document becomes layers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use wepaper_json::Value;
 
@@ -15,10 +16,10 @@ use crate::read::Files;
 use crate::read::puppet::layers_from_scene;
 use crate::{Engine, Fill, LoadError, Viewport};
 
-use super::bindings::{Bindings, SceneField, Slot};
+use super::bindings::{Bindings, SceneField, Slot, holds};
 use super::particles::ParticleLayer;
 use super::puppet::PuppetState;
-use super::shade::{PassInput, Shade, TextureChoice, TextureRef};
+use super::shade::{Feed, PassInput, Shade, TextureChoice, TextureRef};
 use super::{BufferSpec, Effect, ImageLayer, ImageMode, Layer, LayerKind, SceneInstance, SoundLayer, Step};
 
 impl SceneInstance {
@@ -28,7 +29,7 @@ impl SceneInstance {
     /// wallpaper's own. A layer that cannot be built is skipped and noted.
     pub(crate) fn build(
         engine: &mut Engine,
-        files: &Files,
+        files: Rc<Files>,
         project: Project,
         viewport: Viewport,
         values: &[(String, Value)],
@@ -49,6 +50,43 @@ impl SceneInstance {
         let mut skipped = Vec::new();
         let index_of: HashMap<i64, usize> =
             scene.objects.iter().enumerate().map(|(index, object)| (object.id, index)).collect();
+        // Pre-scan which layer ids are referenced by `_rt_imageLayerComposite_<id>` and which
+        // objects are initially visible so hidden non-read layers defer texture decode/upload.
+        let mut referenced_ids: HashSet<i64> = HashSet::new();
+        for object in &scene.objects {
+            let effects = match &object.kind {
+                ObjectKind::Image(image) => image.effects.as_slice(),
+                ObjectKind::Text(text) => text.effects.as_slice(),
+                _ => &[],
+            };
+            for effect in effects {
+                for pass in &effect.passes {
+                    for tex in pass.textures.iter().flatten() {
+                        if let Some(rest) = tex.strip_prefix("_rt_imageLayerComposite_")
+                            && let Some(id) = rest.split('_').next().and_then(|s| s.parse::<i64>().ok())
+                        {
+                            referenced_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut initially_shown = vec![false; scene.objects.len()];
+        for (index, object) in scene.objects.iter().enumerate() {
+            let self_visible = match &object.visible.user {
+                Some(link) => bindings
+                    .properties
+                    .get(&link.name)
+                    .map_or(object.visible.value, |v| holds(v, link.condition.as_deref())),
+                None => object.visible.value,
+            };
+            let parent_shown = object
+                .parent
+                .and_then(|id| index_of.get(&id).copied())
+                .filter(|&p| p < index)
+                .is_none_or(|p| initially_shown[p]);
+            initially_shown[index] = self_visible && parent_shown;
+        }
         // A 3D scene has no size of its own: its flat layers measure against a screen.
         let mut scene_size = match scene.general.orthogonal {
             Some(size) => Some(size).filter(|s| s[0] > 0.0 && s[1] > 0.0),
@@ -74,15 +112,16 @@ impl SceneInstance {
         bindings.link(&general.shake_speed, Slot::Scene(SceneField::ShakeSpeed));
         bindings.link(&general.ambient, Slot::Scene(SceneField::Ambient));
         bindings.link(&general.skylight, Slot::Scene(SceneField::Skylight));
-        bindings.hdr = scene.general.hdr;
-        // The bloom is built when the scene can ever bloom: now, or when a property says so.
+        let hdr = scene.general.hdr && engine.allow_hdr;
+        bindings.hdr = hdr;
+        // The bloom is built when the scene can ever bloom and bloom is enabled for this engine.
         // A scene in a high dynamic range has its own.
-        let blooms = scene.general.bloom.value || scene.general.bloom.user.is_some();
-        let bloom = (blooms && !scene.general.hdr)
-            .then(|| build_bloom(engine, files, &mut bindings, &scene))
+        let blooms = engine.allow_bloom && (scene.general.bloom.value || scene.general.bloom.user.is_some());
+        let bloom = (blooms && !hdr)
+            .then(|| build_bloom(engine, &files, &mut bindings, &scene))
             .and_then(|bloom| bloom.inspect_err(|why| log::warn!("bloom: {why}")).ok());
-        let hdr_bloom = (blooms && scene.general.hdr)
-            .then(|| super::hdr::HdrBloom::build(engine, files, &mut bindings, &scene.general.bloom_hdr))
+        let hdr_bloom = (blooms && hdr)
+            .then(|| super::hdr::HdrBloom::build(engine, &files, &mut bindings, &scene.general.bloom_hdr))
             .and_then(|bloom| bloom.inspect_err(|why| log::warn!("hdr bloom: {why}")).ok())
             .map(|mut bloom| {
                 bloom.enabled = scene.general.bloom.value;
@@ -91,15 +130,19 @@ impl SceneInstance {
         let mut layers = Vec::with_capacity(scene.objects.len());
         for (index, object) in scene.objects.iter().enumerate() {
             bindings.owner = (index, None);
+            let is_provider = referenced_ids.contains(&object.id);
+            let lazy = !initially_shown[index] && !is_provider;
             let kind = match &object.kind {
                 ObjectKind::Image(image) => {
                     match build_image(
                         engine,
-                        files,
+                        &files,
                         &mut bindings,
                         index,
                         image,
                         scene_size.unwrap_or([1920.0, 1080.0]),
+                        is_provider,
+                        lazy,
                     ) {
                         Ok(layer) => {
                             // A scene without a size of its own takes its first picture's.
@@ -113,7 +156,7 @@ impl SceneInstance {
                         }
                     }
                 }
-                ObjectKind::Text(text) => match build_text(engine, files, &mut bindings, text) {
+                ObjectKind::Text(text) => match build_text(engine, &files, &mut bindings, text, lazy) {
                     Ok(layer) => LayerKind::Image(Box::new(layer)),
                     Err(why) => {
                         log::warn!("text layer {} ({}) is skipped: {why}", object.name, object.id);
@@ -128,7 +171,7 @@ impl SceneInstance {
                         .filter_map(|file| {
                             engine
                                 .share
-                                .on_disk(files, file)
+                                .on_disk(&files, file)
                                 .inspect_err(|why| log::warn!("sound {file}: {why}"))
                                 .ok()
                         })
@@ -146,11 +189,12 @@ impl SceneInstance {
                     // The object's id as the seed: the same wallpaper plays the same.
                     match ParticleLayer::build(
                         engine,
-                        files,
+                        &files,
                         &mut bindings,
                         particles,
                         index,
                         object.id as u64,
+                        lazy,
                     ) {
                         Ok(layer) => LayerKind::Particles(Box::new(layer)),
                         Err(why) => {
@@ -163,11 +207,12 @@ impl SceneInstance {
                 ObjectKind::Model(model) => {
                     match super::model::ModelLayer::build(
                         engine,
-                        files,
+                        &files,
                         &mut bindings,
                         model,
                         index,
                         &mut skipped,
+                        lazy,
                     ) {
                         Ok(layer) => LayerKind::Model(Box::new(layer)),
                         Err(why) => {
@@ -221,14 +266,25 @@ impl SceneInstance {
                 world: Mat4::IDENTITY,
                 shown: true,
                 read: false,
+                provides: false,
+                reflects: false,
                 kind,
             });
+        }
+
+        let mut layers_by_name = HashMap::with_capacity(layers.len());
+        let mut layers_by_id = HashMap::with_capacity(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            layers_by_name.entry(layer.name.clone()).or_insert(index);
+            layers_by_id.entry(layer.id).or_insert(index);
         }
 
         bindings.settle_followers();
         let mut instance = Self {
             order: (0..layers.len()).collect(),
             layers,
+            layers_by_name,
+            layers_by_id,
             bindings,
             #[cfg(feature = "script")]
             scripts: None,
@@ -241,12 +297,12 @@ impl SceneInstance {
             view_projection: Mat4::IDENTITY,
             skipped,
             project,
+            files,
             bloom,
-            hdr: scene.general.hdr,
+            hdr,
             hdr_bloom,
-            provides: std::collections::HashSet::new(),
             reads: Vec::new(),
-            reflects: std::collections::HashSet::new(),
+            any_reflects: false,
             videos: Vec::new(),
             parallax: super::Parallax {
                 enabled: scene.general.parallax.value,
@@ -255,6 +311,7 @@ impl SceneInstance {
                 mouse_influence: scene.general.parallax_mouse_influence.value,
             },
             eased_pointer: [0.5, 0.5],
+            last_pointer: [0.5, 0.5],
             shake: super::Shake {
                 enabled: scene.general.shake.value,
                 amplitude: scene.general.shake_amplitude.value,
@@ -262,6 +319,7 @@ impl SceneInstance {
                 speed: scene.general.shake_speed.value,
             },
             last_time: 0.0,
+            last_evict_check: 0.0,
             wants_audio: false,
             paused: false,
             sound: (false, 0.0),
@@ -279,10 +337,16 @@ impl SceneInstance {
             lights,
             ambient: scene.general.ambient.value,
             skylight: scene.general.skylight.value,
+            transforms_dirty: true,
+            effect_scale: engine.effect_scale,
+            scratch_passed: Vec::new(),
+            scratch_changes: Vec::new(),
+            scratch_pictures: Vec::new(),
+            scratch_named: Vec::new(),
         };
         instance.camera_layer = camera_layer.filter(|_| instance.perspective.is_some());
         instance.attached = instance.layers.iter().any(|layer| layer.attachment.is_some());
-        instance.hold_videos();
+        instance.hold_videos(engine);
         let (sound, volume) = (engine.share.videos.options.audio, engine.share.videos.options.volume);
         instance.set_sound(sound, volume);
         // Every property takes effect once: the wallpaper's own value, or the user's.
@@ -294,14 +358,18 @@ impl SceneInstance {
             }
         }
         #[cfg(feature = "script")]
-        instance.attach_scripts(files);
+        {
+            let files = Rc::clone(&instance.files);
+            instance.attach_scripts(&files);
+        }
+        instance.update_transforms();
         Ok(instance)
     }
 }
 
 impl SceneInstance {
     /// Takes a place on every video the layers show, each video once.
-    fn hold_videos(&mut self) {
+    fn hold_videos(&mut self, engine: &Engine) {
         let mut streams: Vec<crate::video::SharedVideo> = Vec::new();
         let mut wants_audio = false;
         let mut provides = std::collections::HashSet::new();
@@ -345,29 +413,43 @@ impl SceneInstance {
         }
         self.videos = streams.into_iter().map(crate::video::VideoHold::new).collect();
         self.wants_audio = wants_audio;
-        self.provides = provides;
         self.reads = reads
             .into_iter()
-            .filter_map(|(reader, id)| Some((reader, self.layers.iter().position(|layer| layer.id == id)?)))
+            .filter_map(|(reader, id)| Some((reader, self.layers_by_id.get(&id).copied()?)))
             .collect();
-        // Reflections are lit surfaces of 3D scenes: models, and flat layers with a normal map.
-        self.reflects = self
-            .layers
-            .iter()
-            .filter(|layer| match &layer.kind {
+        let mut any_reflects = false;
+        for layer in &mut self.layers {
+            layer.provides = provides.contains(&layer.id);
+            if layer.provides
+                && let LayerKind::Image(image) = &mut layer.kind
+                && image.mode != ImageMode::Fullscreen
+                && image.extent != [1.0, 1.0]
+                && (image.quad_unit.is_none() || image.base_quad.is_none())
+                && let Ok((_, quad_unit, base_quad)) =
+                    quads(engine, image.mode, image.size, image.center, image.extent, true, true)
+            {
+                if image.quad_unit.is_none() {
+                    image.quad_unit = quad_unit;
+                }
+                if image.base_quad.is_none() {
+                    image.base_quad = base_quad;
+                }
+            }
+            layer.reflects = match &layer.kind {
                 LayerKind::Model(model) => model.passes().any(|shade| shade.wants_reflection),
                 LayerKind::Image(image) => image.base.wants_reflection,
                 _ => false,
-            })
-            .map(|layer| layer.id)
-            .collect();
+            };
+            any_reflects |= layer.reflects;
+        }
+        self.any_reflects = any_reflects;
     }
 }
 
 /// The scene's bloom passes, from the stock shaders.
 fn build_bloom(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     scene: &Scene,
 ) -> Result<super::Bloom, String> {
@@ -393,6 +475,7 @@ fn build_bloom(
                 constants,
                 buffers: &["_bloom".to_owned()],
                 slots: &[],
+                lazy: false,
             },
             bindings,
         )
@@ -477,13 +560,16 @@ pub(super) fn constants(pass: &MaterialPass) -> Vec<(String, Dyn<Value>)> {
     pass.constants.iter().map(|(name, value)| (name.clone(), Dyn::read(value, Value::Null))).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_image(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     index: usize,
     image: &ImageObject,
     scene_size: [f32; 2],
+    is_provider: bool,
+    lazy: bool,
 ) -> Result<ImageLayer, String> {
     let model = ModelDoc::parse(&read_doc(files, &image.image)?);
     let material = MaterialDoc::parse(&read_doc(files, &model.material)?);
@@ -504,6 +590,7 @@ fn build_image(
             constants: &constants(pass),
             buffers: &[],
             slots: &[],
+            lazy,
         },
         bindings,
     )?;
@@ -539,13 +626,18 @@ fn build_image(
         -f32::from(image.alignment.horizontal) * size[0] / 2.0,
         -f32::from(image.alignment.vertical) * size[1] / 2.0,
     ];
-    let (quad, quad_unit, base_quad) = quads(engine, size, center, extent)?;
-    let (effects, buffers) = build_effects(engine, files, bindings, &image.effects);
+    let (effects, buffers) = build_effects(engine, files, bindings, &image.effects, lazy);
+    let blend_pass = blend_pass(engine, files, bindings, image.blend_mode);
+    let needs_chain_quads =
+        mode == ImageMode::Compose || !effects.is_empty() || blend_pass.is_some() || is_provider;
+    let (quad, quad_unit, base_quad) =
+        quads(engine, mode, size, center, extent, needs_chain_quads, needs_chain_quads)?;
     // A puppet: the picture goes on a mesh that bones bend.
+    let use_warp = !effects.is_empty() || blend_pass.is_some() || is_provider;
     let puppet = model.puppet.as_deref().and_then(|path| {
         let made = engine.share.puppet(files, path, extent).and_then(|shared| {
             let layers = layers_from_scene(&image.animation_layers);
-            PuppetState::new(engine, files, bindings, shared, layers, pass, index)
+            PuppetState::new(engine, files, bindings, shared, layers, pass, index, use_warp, lazy)
         });
         match made {
             Ok(mut puppet) => {
@@ -559,10 +651,32 @@ fn build_image(
             }
         }
     });
+    let plain_passthrough = mode == ImageMode::Fullscreen
+        && pass.shader == "passthrough"
+        && pass.combos.get("UNPREMULTIPLY").copied().unwrap_or(0) == 0
+        && pass.combos.get("BLENDMODE").copied().unwrap_or(0) == 0
+        && base.samplers.len() == 1
+        && matches!(base.samplers[0].2, TextureRef::Background)
+        && !base.feeds.iter().any(|(_, feed)| {
+            matches!(
+                feed,
+                Feed::Color
+                    | Feed::Color4
+                    | Feed::Alpha
+                    | Feed::Brightness
+                    | Feed::Time
+                    | Feed::Daytime
+                    | Feed::PointerPosition
+                    | Feed::ParallaxPosition
+                    | Feed::Audio { .. }
+            )
+        });
 
-    Ok(ImageLayer {
+    let mut layer = ImageLayer {
         mode,
         size,
+        center,
+        extent,
         alpha: image.alpha.value,
         color: image.color.value,
         brightness: image.brightness.value,
@@ -574,13 +688,20 @@ fn build_image(
         quad_unit,
         base_quad,
         text: None,
-        blend_pass: blend_pass(engine, files, bindings, image.blend_mode),
+        blend_pass,
         puppet,
-    })
+        plain_passthrough,
+        last_use: Vec::new(),
+        visible_steps_count: 0,
+        effects_want_background: false,
+        effects_dirty: true,
+    };
+    layer.refresh_effect_cache();
+    Ok(layer)
 }
 
 /// The pass that composites a layer with blend mode `mode`; `None` for plain blending.
-fn blend_pass(engine: &mut Engine, files: &Files, bindings: &mut Bindings, mode: i32) -> Option<Shade> {
+fn blend_pass(engine: &mut Engine, files: &Rc<Files>, bindings: &mut Bindings, mode: i32) -> Option<Shade> {
     if mode == 0 {
         return None;
     }
@@ -596,6 +717,7 @@ fn blend_pass(engine: &mut Engine, files: &Files, bindings: &mut Bindings, mode:
             constants: &[],
             buffers: &[],
             slots: &[],
+            lazy: false,
         },
         bindings,
     )
@@ -603,44 +725,63 @@ fn blend_pass(engine: &mut Engine, files: &Files, bindings: &mut Bindings, mode:
     .ok()
 }
 
-/// The three quads a layer is drawn with: in layer space over the picture, in layer
-/// space over a whole buffer, and in clip space over the picture.
+pub(super) type LayerQuads = (Option<Mesh>, Option<Mesh>, Option<Mesh>);
+
+/// The quads a layer is drawn with: in layer space over the picture, in layer
+/// space over a whole buffer (omitted when equal to `quad` or unused), and in clip
+/// space over the picture (omitted when `engine.fullscreen` matches or unused).
 pub(super) fn quads(
     engine: &Engine,
+    mode: ImageMode,
     size: [f32; 2],
     center: [f32; 2],
     extent: [f32; 2],
-) -> Result<(Mesh, Mesh, Mesh), String> {
+    needs_unit: bool,
+    needs_base: bool,
+) -> Result<LayerQuads, String> {
+    if mode == ImageMode::Fullscreen {
+        return Ok((None, None, None));
+    }
     // Where the picture's centre is from the layer's origin.
     let (w, h) = (size[0], size[1]);
     let [ax, ay] = center;
     let (x0, x1, y0, y1) = (ax - w / 2.0, ax + w / 2.0, ay - h / 2.0, ay + h / 2.0);
     let [u, v] = extent;
     let mesh = |corners: &[[f32; 5]; 4]| Mesh::quad(&engine.gl, corners).map_err(|e| e.to_string());
-    Ok((
-        mesh(&[[x0, y0, 0.0, 0.0, v], [x1, y0, 0.0, u, v], [x0, y1, 0.0, 0.0, 0.0], [x1, y1, 0.0, u, 0.0]])?,
-        mesh(&[
+    let unit = extent == [1.0, 1.0];
+    let quad =
+        mesh(&[[x0, y0, 0.0, 0.0, v], [x1, y0, 0.0, u, v], [x0, y1, 0.0, 0.0, 0.0], [x1, y1, 0.0, u, 0.0]])?;
+    let quad_unit = if needs_unit && !unit {
+        Some(mesh(&[
             [x0, y0, 0.0, 0.0, 1.0],
             [x1, y0, 0.0, 1.0, 1.0],
             [x0, y1, 0.0, 0.0, 0.0],
             [x1, y1, 0.0, 1.0, 0.0],
-        ])?,
-        mesh(&[
+        ])?)
+    } else {
+        None
+    };
+    let base_quad = if needs_base && !unit {
+        Some(mesh(&[
             [-1.0, -1.0, 0.0, 0.0, 0.0],
             [1.0, -1.0, 0.0, u, 0.0],
             [-1.0, 1.0, 0.0, 0.0, v],
             [1.0, 1.0, 0.0, u, v],
-        ])?,
-    ))
+        ])?)
+    } else {
+        None
+    };
+    Ok((Some(quad), quad_unit, base_quad))
 }
 
 /// A layer's effects and the buffers they declare. An effect that cannot be built
 /// is kept switched off, so the chain still joins up and the layer shows without it.
 fn build_effects(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     uses: &[EffectUse],
+    lazy: bool,
 ) -> (Vec<Effect>, Vec<BufferSpec>) {
     let mut buffers: Vec<BufferSpec> = Vec::new();
     let mut effects = Vec::new();
@@ -653,7 +794,7 @@ fn build_effects(
         } else {
             effect_use.name.clone()
         };
-        match build_effect(engine, files, bindings, effect_use, &mut buffers) {
+        match build_effect(engine, files, bindings, effect_use, &mut buffers, lazy) {
             Ok(steps) => effects.push(Effect { name, visible: effect_use.visible.value, steps }),
             Err(why) => {
                 log::warn!("effect {} is skipped: {why}", effect_use.file);
@@ -668,16 +809,15 @@ fn build_effects(
 /// A text layer: an image layer whose picture is rasterised text.
 fn build_text(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     text: &TextObject,
+    lazy: bool,
 ) -> Result<ImageLayer, String> {
     use super::text::{TextState, TextStyleSpec, TextSurface};
-    let font = engine
-        .share
-        .font(files, &text.font)
-        .or_else(|| engine.share.font(files, "fonts/NotoSans-Regular.ttf"))
-        .or_else(|| engine.share.font(files, "systemfont_sans"))
+    let (font, font_name) = [text.font.as_str(), "fonts/NotoSans-Regular.ttf", "systemfont_sans"]
+        .into_iter()
+        .find_map(|name| engine.share.font(files, name).map(|f| (f, name.to_owned())))
         .ok_or_else(|| format!("font {} is not there and neither is a fallback", text.font))?;
     let side = |name: &str, low: &str, high: &str| {
         if name == low {
@@ -710,15 +850,21 @@ fn build_text(
             constants: &[],
             buffers: &[],
             slots: &[],
+            lazy,
         },
         bindings,
     )?;
-    let state = TextState { text: text.text.value.clone(), font, style, size, surface, dirty: true };
-    let (quad, quad_unit, base_quad) = quads(engine, size, state.offset(), [1.0, 1.0])?;
-    let (effects, buffers) = build_effects(engine, files, bindings, &text.effects);
-    Ok(ImageLayer {
+    let static_text = !text.text.is_driven();
+    let state = TextState::new(text.text.value.clone(), font, font_name, static_text, style, size, surface);
+    let center = state.offset();
+    let (quad, quad_unit, base_quad) =
+        quads(engine, ImageMode::Normal, size, center, [1.0, 1.0], false, false)?;
+    let (effects, buffers) = build_effects(engine, files, bindings, &text.effects, lazy);
+    let mut layer = ImageLayer {
         mode: ImageMode::Normal,
         size,
+        center,
+        extent: [1.0, 1.0],
         alpha: text.alpha.value,
         color: text.color.value,
         brightness: text.brightness.value,
@@ -732,7 +878,14 @@ fn build_text(
         text: Some(state),
         blend_pass: blend_pass(engine, files, bindings, text.blend_mode),
         puppet: None,
-    })
+        plain_passthrough: false,
+        last_use: Vec::new(),
+        visible_steps_count: 0,
+        effects_want_background: false,
+        effects_dirty: true,
+    };
+    layer.refresh_effect_cache();
+    Ok(layer)
 }
 
 /// The slot of the layer buffer called `name`, declared on first mention.
@@ -746,10 +899,11 @@ fn buffer_slot(buffers: &mut Vec<BufferSpec>, name: &str, scale: f32) -> usize {
 
 fn build_effect(
     engine: &mut Engine,
-    files: &Files,
+    files: &Rc<Files>,
     bindings: &mut Bindings,
     effect_use: &crate::doc::EffectUse,
     buffers: &mut Vec<BufferSpec>,
+    lazy: bool,
 ) -> Result<Vec<Step>, String> {
     let effect = EffectDoc::parse(&read_doc(files, &effect_use.file)?);
     for fbo in &effect.fbos {
@@ -824,6 +978,7 @@ fn build_effect(
                 constants: &values,
                 buffers: &names,
                 slots: &[],
+                lazy,
             },
             bindings,
         )?;

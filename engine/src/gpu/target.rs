@@ -1,8 +1,31 @@
 //! Render targets and the pool effect chains borrow them from.
 
+use std::cmp::Reverse;
+
 use glow::HasContext;
 
 use super::{Gl, GpuError, MemoryClass, Texture, TextureFormat};
+
+/// Common render-target side buckets. Effect chains quantise down to one of these
+/// so layers with slightly different authored sizes share pooled targets.
+const BUCKETS: &[u32] = &[32, 64, 96, 128, 192, 256, 384, 512, 720, 1080, 1280, 1440, 1920, 2160, 2560, 3840];
+
+/// Clamps `pixels` to `1..=max_side.max(1)` and rounds down to a shared pool bucket
+/// (keeping tiny sizes `<= 32` exact).
+pub fn bucket_side(pixels: u32, max_side: u32) -> u32 {
+    let clamped = pixels.clamp(1, max_side.max(1));
+    if clamped <= BUCKETS[0] {
+        return clamped;
+    }
+    let last = *BUCKETS.last().expect("non-empty bucket table");
+    if clamped > last {
+        return ((clamped / 512) * 512).max(last);
+    }
+    match BUCKETS.binary_search(&clamped) {
+        Ok(i) => BUCKETS[i],
+        Err(i) => BUCKETS[i - 1],
+    }
+}
 
 /// A texture that can be drawn into.
 pub struct Target {
@@ -12,6 +35,7 @@ pub struct Target {
     pub texture: Texture,
     /// How near what was drawn is, for a target a 3D scene is drawn in.
     depth: Option<glow::Renderbuffer>,
+    class: MemoryClass,
     /// The frame it was last given back in; the pool trims by it.
     idle_since: u64,
 }
@@ -19,17 +43,39 @@ pub struct Target {
 impl Target {
     /// A target of the given size.
     pub fn new(gl: &Gl, width: u32, height: u32, format: TextureFormat) -> Result<Self, GpuError> {
-        Self::make(gl, width, height, format, Kind::Plain)
+        Self::make(gl, width, height, format, Kind::Plain, MemoryClass::Targets)
+    }
+
+    /// A target of the given size counted under `class` (for example [`MemoryClass::Video`]).
+    pub fn new_in_class(
+        gl: &Gl,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        class: MemoryClass,
+    ) -> Result<Self, GpuError> {
+        Self::make(gl, width, height, format, Kind::Plain, class)
     }
 
     /// A target of the given size with a depth buffer: what a 3D scene is drawn in.
     pub fn with_depth(gl: &Gl, width: u32, height: u32, format: TextureFormat) -> Result<Self, GpuError> {
-        Self::make(gl, width, height, format, Kind::Depth)
+        Self::make(gl, width, height, format, Kind::Depth, MemoryClass::Targets)
     }
 
-    fn make(gl: &Gl, width: u32, height: u32, format: TextureFormat, kind: Kind) -> Result<Self, GpuError> {
+    fn make(
+        gl: &Gl,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        kind: Kind,
+        class: MemoryClass,
+    ) -> Result<Self, GpuError> {
         let levels = if kind == Kind::Mipmapped { u32::MAX } else { 1 };
-        let texture = Texture::empty_levels(gl, format, width, height, MemoryClass::Targets, levels)?;
+        let texture = Texture::empty_levels(gl, format, width, height, class, levels)?;
+        if kind == Kind::Mipmapped {
+            // Reflections sample across mip levels via `textureLod(roughness)`; keep smooth interpolation.
+            texture.set_trilinear();
+        }
         let depth = kind == Kind::Depth;
         // SAFETY: the context is current; the texture and the renderbuffer attached are
         // alive for as long as this target.
@@ -73,14 +119,20 @@ impl Target {
             (framebuffer, depth)
         };
         if depth.is_some() {
-            gl.account(MemoryClass::Targets, Self::depth_bytes(width, height) as i64);
+            gl.account(class, Self::depth_bytes(width, height) as i64);
         }
-        Ok(Self { gl: gl.clone(), framebuffer, texture, depth, idle_since: 0 })
+        Ok(Self { gl: gl.clone(), framebuffer, texture, depth, class, idle_since: 0 })
     }
 
     /// What a depth buffer of this size takes: 24 bits of depth, stored in four bytes.
     fn depth_bytes(width: u32, height: u32) -> u64 {
         u64::from(width) * u64::from(height) * 4
+    }
+
+    /// Total video memory owned by this target (colour texture plus any depth buffer).
+    pub fn bytes(&self) -> u64 {
+        self.texture.bytes()
+            + if self.depth.is_some() { Self::depth_bytes(self.width(), self.height()) } else { 0 }
     }
 
     /// Whether the target has a depth buffer.
@@ -153,8 +205,8 @@ impl Target {
         let (width, height) = (self.width() as usize, self.height() as usize);
         let mut pixels = vec![0u8; width * height * 4];
         self.bind();
-        self.gl.tight_rows();
-        // SAFETY: the buffer holds width * height RGBA pixels and rows were just declared tight.
+        self.gl.pack_alignment(4);
+        // SAFETY: the buffer holds width * height RGBA pixels, 4-byte aligned.
         unsafe {
             self.gl.raw().read_pixels(
                 0,
@@ -174,6 +226,64 @@ impl Target {
         }
         pixels
     }
+
+    /// Reads the picture directly into `dst` as raw bottom-up `BGRA` pixels (`width * height * 4` bytes).
+    ///
+    /// Panics if `dst` is smaller than `width * height * 4`.
+    pub fn read_bgra_into(&self, dst: &mut [u8]) {
+        let (width, height) = (self.width() as usize, self.height() as usize);
+        let needed = width * height * 4;
+        assert!(dst.len() >= needed, "read_bgra_into buffer too small: {} bytes, {needed} needed", dst.len());
+        self.bind();
+        self.gl.pack_alignment(4);
+        // SAFETY: the framebuffer is bound and `dst` holds at least `width * height` 4-byte BGRA pixels.
+        unsafe {
+            self.gl.raw().read_pixels(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                glow::BGRA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut dst[..needed])),
+            );
+        }
+    }
+
+    /// Reads the picture as top-down tightly packed `RGB` (`width * height * 3` bytes) into `rgb_out`,
+    /// reusing `rgba_scratch` for the 4-byte aligned GPU readback.
+    pub fn read_rgb_into(&self, rgba_scratch: &mut Vec<u8>, rgb_out: &mut Vec<u8>) {
+        let (width, height) = (self.width() as usize, self.height() as usize);
+        if width == 0 || height == 0 {
+            rgb_out.clear();
+            return;
+        }
+        let rgba_len = width * height * 4;
+        rgba_scratch.resize(rgba_len, 0);
+        self.bind();
+        self.gl.pack_alignment(4);
+        // SAFETY: the framebuffer is bound and `rgba_scratch` holds `width * height` RGBA pixels.
+        unsafe {
+            self.gl.raw().read_pixels(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba_scratch[..rgba_len])),
+            );
+        }
+        let rgb_len = width * height * 3;
+        rgb_out.clear();
+        rgb_out.reserve(rgb_len);
+        let row_rgba = width * 4;
+        for row in rgba_scratch[..rgba_len].chunks_exact(row_rgba).rev() {
+            for px in row.as_chunks::<4>().0 {
+                rgb_out.extend_from_slice(&px[..3]);
+            }
+        }
+    }
 }
 
 impl Drop for Target {
@@ -185,7 +295,7 @@ impl Drop for Target {
             if let Some(depth) = self.depth {
                 self.gl.raw().delete_renderbuffer(depth);
                 self.gl.account(
-                    MemoryClass::Targets,
+                    self.class,
                     -(Self::depth_bytes(self.texture.width, self.texture.height) as i64),
                 );
             }
@@ -218,7 +328,10 @@ pub struct TargetPool {
 }
 
 /// A returned target nobody asked for in this many frames is freed.
-const KEEP_FRAMES: u64 = 120;
+const KEEP_FRAMES: u64 = 30;
+
+/// Maximum idle video memory kept warm in the pool between frames (64 MiB).
+const MAX_IDLE_BYTES: u64 = 64 << 20;
 
 impl TargetPool {
     /// An empty pool.
@@ -228,6 +341,19 @@ impl TargetPool {
 
     /// A target of exactly this size and format, reused if one is free.
     pub fn take(&mut self, width: u32, height: u32, format: TextureFormat) -> Result<Target, GpuError> {
+        self.lend(width, height, format, Kind::Plain)
+    }
+
+    /// A target whose sides are clamped to `max_side` and rounded down via [`bucket_side`].
+    pub fn take_bucketed(
+        &mut self,
+        width: u32,
+        height: u32,
+        max_side: u32,
+        format: TextureFormat,
+    ) -> Result<Target, GpuError> {
+        let width = bucket_side(width, max_side);
+        let height = bucket_side(height, max_side);
         self.lend(width, height, format, Kind::Plain)
     }
 
@@ -263,7 +389,7 @@ impl TargetPool {
         };
         let target = match self.free.iter().position(fits) {
             Some(index) => self.free.swap_remove(index),
-            None => Target::make(&self.gl, width, height, format, kind)?,
+            None => Target::make(&self.gl, width, height, format, kind, MemoryClass::Targets)?,
         };
         self.lent += 1;
         self.peak_lent = self.peak_lent.max(self.lent);
@@ -277,11 +403,20 @@ impl TargetPool {
         self.free.push(target);
     }
 
-    /// Marks the end of a frame and frees targets that sat unused for a while.
+    /// Marks the end of a frame and frees targets that sat unused for a while or
+    /// push idle pool memory over the budget.
     pub fn end_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
         self.free.retain(|t| frame - t.idle_since < KEEP_FRAMES);
+        while self.idle_bytes() > MAX_IDLE_BYTES {
+            let Some((index, _)) =
+                self.free.iter().enumerate().min_by_key(|(_, t)| (t.idle_since, Reverse(t.bytes())))
+            else {
+                break;
+            };
+            self.free.swap_remove(index);
+        }
     }
 
     /// Frees every target that is not lent out.
@@ -292,5 +427,43 @@ impl TargetPool {
     /// How many targets sit in the pool unused.
     pub fn idle(&self) -> usize {
         self.free.len()
+    }
+
+    /// Total video memory held by targets currently sitting unused in the pool.
+    pub fn idle_bytes(&self) -> u64 {
+        self.free.iter().map(Target::bytes).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUCKETS, bucket_side};
+
+    #[test]
+    fn bucket_side_hits_standard_resolutions_and_caps() {
+        for &exact in BUCKETS {
+            assert_eq!(bucket_side(exact, 8192), exact);
+        }
+        assert_eq!(bucket_side(0, 1920), 1);
+        assert_eq!(bucket_side(17, 1920), 17);
+        assert_eq!(bucket_side(32, 1920), 32);
+        assert_eq!(bucket_side(33, 1920), 32);
+        assert_eq!(bucket_side(2500, 2560), 2160);
+        assert_eq!(bucket_side(3840, 1440), 1440);
+        assert_eq!(bucket_side(3900, 8192), 3840);
+        assert_eq!(bucket_side(4096, 8192), 4096);
+        assert_eq!(bucket_side(4500, 8192), 4096);
+    }
+
+    #[test]
+    fn bucket_side_is_monotonic_and_bounded() {
+        let mut prev = 0;
+        for pixels in 1..=5000 {
+            let bucket = bucket_side(pixels, 4096);
+            assert!(bucket >= prev, "non-monotonic at {pixels}: {bucket} < {prev}");
+            assert!(bucket <= pixels);
+            assert!(bucket <= 4096);
+            prev = bucket;
+        }
     }
 }

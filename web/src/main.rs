@@ -59,8 +59,29 @@ impl Fatal {
     }
 }
 
+fn env_is_cpu() -> bool {
+    std::env::var("WEPAPER_RENDERER").ok().is_some_and(|value| value.eq_ignore_ascii_case("cpu"))
+}
+
+fn env_threads() -> Option<u32> {
+    std::env::var("WEPAPER_CPU_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|n| (1..=16).contains(n))
+}
+
+fn effective_fps(cap: Option<u32>, refresh: u32, cpu: bool) -> (u32, u32) {
+    match cap {
+        Some(cap) if cap > 0 => (cap, cap),
+        _ if cpu => {
+            let capped = refresh.clamp(1, 30);
+            (capped, capped)
+        }
+        _ => (refresh, 0),
+    }
+}
+
 fn main() -> ExitCode {
-    page::prepare_environment();
     let args = match args::parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Run(args)) => args,
         Ok(Invocation::Help) => {
@@ -70,7 +91,11 @@ fn main() -> ExitCode {
         }
         Err(message) => return fail(&Fatal::new(format!("{message} (see --help)"))),
     };
-    match run(args) {
+    let cpu = args.cpu || env_is_cpu();
+    let threads = args.threads.or_else(env_threads);
+    // Must run after argument parsing and strictly before GTK/WebKit starts or spawns threads.
+    page::prepare_environment(cpu, threads);
+    match run(args, cpu) {
         Ok(code) => ExitCode::from(code),
         Err(fatal) => fail(&fatal),
     }
@@ -92,7 +117,7 @@ fn emit(event: &Event) {
 }
 
 /// One wallpaper on one output, from start to the exit code.
-fn run(args: Args) -> Result<u8, Fatal> {
+fn run(args: Args, cpu: bool) -> Result<u8, Fatal> {
     // Before GTK starts: a wallpaper that is not there should not cost a connection
     // to the compositor.
     let location = Location::find(&args.dir, &args.file).map_err(Fatal::new)?;
@@ -119,17 +144,19 @@ fn run(args: Args) -> Result<u8, Fatal> {
     properties::merge(&mut values, args.properties.iter().map(|(name, value)| (name.as_str(), value)));
 
     let refresh = surface::refresh_rate(&monitor);
+    let (fps, limit) = effective_fps(args.fps, refresh, cpu);
     let session = Rc::new(Session {
-        page: Page::new(location),
+        page: Page::new(location, cpu),
         state: RefCell::new(PageState {
             properties: values,
-            fps: args.fps.unwrap_or(refresh),
-            limit: args.fps.unwrap_or(0),
+            fps,
+            limit,
             paused: false,
             volume: args.volume,
             unseen: args.frames.is_some(),
         }),
         refresh,
+        cpu,
         main_loop: glib::MainLoop::new(None, false),
         exit_code: Cell::new(0),
         loaded: Cell::new(false),
@@ -137,9 +164,9 @@ fn run(args: Args) -> Result<u8, Fatal> {
         ready: Cell::new(false),
         audio_wanted: Cell::new(false),
         crashes: Cell::new(0),
-        frames_paused: Rc::new(Cell::new(false)),
         device_look: Rc::new(RefCell::new(frames::Look::default())),
         stage: RefCell::new(None),
+        capture: RefCell::new(None),
         curtain: RefCell::new(None),
         fade: Duration::from_secs_f32(args.fade),
         // A device's page is in nobody's view: there is nothing to bring in.
@@ -176,22 +203,17 @@ fn run(args: Args) -> Result<u8, Fatal> {
         }
     };
     // A device's frames: taken from the page for as long as the session lasts.
-    let _capture = args.frames.map(|frames| {
+    if let Some(frames) = args.frames {
         let weak = Rc::downgrade(&session);
-        let (paused, look) = (session.frames_paused.clone(), session.device_look.clone());
-        frames::Capture::start(
-            session.page.widget(),
-            frames,
-            args.fps.unwrap_or(30),
-            paused,
-            look,
-            move || {
+        let look = session.device_look.clone();
+        let capture =
+            frames::Capture::start(session.page.widget(), frames, args.fps.unwrap_or(30), look, move || {
                 if let Some(session) = weak.upgrade() {
                     session.stop_with(Fatal::new("the device's program stopped taking frames"));
                 }
-            },
-        )
-    });
+            });
+        *session.capture.borrow_mut() = Some(capture);
+    }
 
     let weak = Rc::downgrade(&session);
     session.page.on_event(move |event| {
@@ -226,6 +248,7 @@ fn run(args: Args) -> Result<u8, Fatal> {
     window.present();
     log::info(&format!("{} on {}", args.dir.join(&args.file).display(), args.output));
     session.main_loop.run();
+    *session.capture.borrow_mut() = None;
     window.destroy();
     Ok(session.exit_code.get())
 }
@@ -314,6 +337,8 @@ struct Session {
     state: RefCell<PageState>,
     /// The output's refresh rate: the frame rate a page is told when there is no cap.
     refresh: u32,
+    /// Running in zero-VRAM CPU software mode.
+    cpu: bool,
     main_loop: glib::MainLoop,
     exit_code: Cell<u8>,
     loaded: Cell<bool>,
@@ -323,12 +348,12 @@ struct Session {
     /// Whether the page listens to the audio spectrum.
     audio_wanted: Cell<bool>,
     crashes: Cell<u32>,
-    /// For a device: no frames are taken while the wallpaper is paused.
-    frames_paused: Rc<Cell<bool>>,
     /// For a device: the part of the page it shows, and the snapshot's file.
     device_look: Rc<RefCell<frames::Look>>,
     /// For a device: the page's hidden window, drawn as finely as the look needs.
     stage: RefCell<Option<frames::Stage>>,
+    /// For a device: timer-driven snapshot capture, stopped while paused.
+    capture: RefCell<Option<frames::Capture>>,
     /// The window on the output while nothing of it shows yet: the page is loading.
     curtain: RefCell<Option<gtk::Window>>,
     /// How long the loaded page takes to come into view.
@@ -363,7 +388,7 @@ impl Session {
             Command::Pause => self.set_paused(true),
             Command::Resume => self.set_paused(false),
             Command::Fps(cap) => {
-                let (fps, limit) = if cap == 0 { (self.refresh, 0) } else { (cap, cap) };
+                let (fps, limit) = effective_fps((cap > 0).then_some(cap), self.refresh, self.cpu);
                 let mut state = self.state.borrow_mut();
                 (state.fps, state.limit) = (fps, limit);
                 self.page.run(&bridge::frame_rate(fps, limit));
@@ -380,23 +405,40 @@ impl Session {
                 }
             }
             Command::Frame(fit, framing) => {
-                let mut look = self.device_look.borrow_mut();
-                (look.fit, look.framing, look.once) = (fit, framing, true);
+                {
+                    let mut look = self.device_look.borrow_mut();
+                    (look.fit, look.framing) = (fit, framing);
+                }
                 if let Some(stage) = &*self.stage.borrow() {
                     stage.frame(fit, framing.zoom);
                 }
+                if self.state.borrow().paused
+                    && let Some(capture) = &*self.capture.borrow()
+                {
+                    capture.trigger_once();
+                }
             }
             Command::Stage(file) => {
-                let mut look = self.device_look.borrow_mut();
-                look.once = file.is_some();
-                look.stage = file;
+                let active = file.is_some();
+                self.device_look.borrow_mut().stage = file;
+                if let Some(stage) = &*self.stage.borrow() {
+                    stage.set_snapshot_active(active);
+                }
+                if active
+                    && self.state.borrow().paused
+                    && let Some(capture) = &*self.capture.borrow()
+                {
+                    capture.trigger_once();
+                }
             }
             Command::Quit => self.stop(),
         }
     }
 
     fn set_paused(&self, paused: bool) {
-        self.frames_paused.set(paused);
+        if let Some(capture) = &*self.capture.borrow() {
+            capture.set_paused(paused);
+        }
         self.state.borrow_mut().paused = paused;
         self.page.run(&bridge::paused(paused));
     }

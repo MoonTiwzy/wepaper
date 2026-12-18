@@ -51,8 +51,9 @@ use std::rc::Rc;
 use wepaper_json::Value;
 
 use doc::{Kind, Project};
-use gpu::{Gl, GpuError, Mesh, Program, TargetPool, Texture};
+use gpu::{Gl, GpuError, Mesh, Program, Sampling, TargetPool, Texture, TextureFormat, Uniform};
 use read::{Archive, Files};
+pub use scene::SceneActivity;
 use scene::{FrameInput, PropertyValue, SceneInstance};
 use share::Share;
 use video::VideoInstance;
@@ -165,6 +166,36 @@ impl Wallpaper {
         }
     }
 
+    /// Advances the wallpaper simulation once for `input` (for scenes; returns `0.0` for videos).
+    ///
+    /// Multiple outputs sharing one scene call [`step`](Self::step) once and then
+    /// [`draw_stepped`](Self::draw_stepped) per output.
+    pub fn step(&mut self, engine: &mut Engine, input: &FrameInput) -> f32 {
+        match self {
+            Wallpaper::Scene(scene) => scene.step(engine, input),
+            Wallpaper::Video(_) => 0.0,
+        }
+    }
+
+    /// Draws an already-stepped wallpaper into `to` (`None`: the current surface) of `size`.
+    /// Does not call `engine.end_frame()`; the caller calls [`Engine::end_frame`] once per round.
+    pub fn draw_stepped(
+        &mut self,
+        engine: &mut Engine,
+        input: &FrameInput,
+        to: Option<glow::Framebuffer>,
+        size: (u32, u32),
+        force: bool,
+    ) -> bool {
+        match self {
+            Wallpaper::Scene(scene) => {
+                scene.draw(engine, input, to, size);
+                true
+            }
+            Wallpaper::Video(video) => video.draw(engine, to, size, force),
+        }
+    }
+
     /// Draws the frame for `input` into `to` (`None`: the current surface) of `size`.
     ///
     /// Returns whether anything was drawn: a video draws only when it has a new
@@ -183,6 +214,41 @@ impl Wallpaper {
                 true
             }
             Wallpaper::Video(video) => video.draw(engine, to, size, force),
+        }
+    }
+
+    /// What keeps this wallpaper drawing so outputs can idle at 0 FPS when static.
+    pub fn activity(&self, engine: &Engine) -> SceneActivity {
+        match self {
+            Wallpaper::Scene(scene) => scene.activity(engine),
+            Wallpaper::Video(_) => SceneActivity { video: true, ..SceneActivity::default() },
+        }
+    }
+
+    /// Evicts GPU textures held by this wallpaper (Tier-3 deep pause); textures
+    /// re-upload transparently on the next visible draw.
+    pub fn evict_textures(&mut self) {
+        match self {
+            Wallpaper::Scene(scene) => scene.evict_all_textures(),
+            Wallpaper::Video(video) => {
+                video.stream().borrow_mut().trim_paused();
+            }
+        }
+    }
+
+    /// The video's announced native size, when this is a video wallpaper.
+    pub fn native_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Wallpaper::Video(video) => video.native_size(),
+            Wallpaper::Scene(_) => None,
+        }
+    }
+
+    /// The video's rendered size (after `max_width` capping), when this is a video wallpaper.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Wallpaper::Video(video) => video.video_size(),
+            Wallpaper::Scene(_) => None,
         }
     }
 
@@ -287,14 +353,36 @@ impl Wallpaper {
 }
 
 /// What an engine is set up with.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Wallpaper Engine's `assets` folder; found in Steam when not given.
     pub assets: Option<PathBuf>,
     /// Where compiled programs and prepared videos are kept between runs.
     pub cache_dir: Option<PathBuf>,
-    /// Textures larger than this on a side are loaded from a smaller level; 0 for no limit.
+    /// Textures larger than this on a side are loaded from a smaller level; 0 selects auto.
     pub max_texture_side: u32,
+    /// Allow HDR (`R11F_G11F_B10F` / `RGBA16F`) scene pipelines (`None`: `!gl.caps().software`).
+    pub allow_hdr: Option<bool>,
+    /// Allow scene bloom and HDR bloom (`None`: `!gl.caps().software`).
+    pub allow_bloom: Option<bool>,
+    /// Intermediate effect target resolution scale (`None`: `0.5` on software GL, `1.0` on GPU).
+    pub effect_scale: Option<f32>,
+    /// Compress large decoded color textures to S3TC DXT1/DXT5 on hardware GPUs (default `true`).
+    pub compress_textures: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            assets: None,
+            cache_dir: None,
+            max_texture_side: 0,
+            allow_hdr: None,
+            allow_bloom: None,
+            effect_scale: None,
+            compress_textures: true,
+        }
+    }
 }
 
 /// The engine: the GPU handle with everything shared between playing wallpapers.
@@ -303,10 +391,15 @@ pub struct Engine {
     pub(crate) share: Share,
     pub(crate) pool: TargetPool,
     pub(crate) fullscreen: Mesh,
-    pub(crate) white: Rc<share::SharedTexture>,
+    pub(crate) white_tex: Texture,
     pub(crate) blit: Program,
+    pub(crate) blit_transform: Option<Uniform>,
+    pub(crate) blit_alpha: Option<Uniform>,
     pub(crate) listener: audio::Listener,
     pub(crate) media: audio::Media,
+    pub(crate) allow_hdr: bool,
+    pub(crate) allow_bloom: bool,
+    pub(crate) effect_scale: f32,
     assets: Option<PathBuf>,
 }
 
@@ -319,24 +412,51 @@ impl Engine {
     /// An engine on the context `gl` belongs to.
     pub fn new(gl: &Gl, options: Options) -> Result<Self, LoadError> {
         gl.set_cache_dir(options.cache_dir.as_ref().map(|dir| dir.join("programs")));
+        let software = gl.caps().software;
         let mut share = Share::new(gl);
-        if options.max_texture_side > 0 {
-            share.max_texture_side = options.max_texture_side;
-        }
+        share.max_texture_side = options.max_texture_side;
+        share.compress_textures = options.compress_textures;
         if let Some(dir) = &options.cache_dir {
             share.video_dir = dir.join("video");
             share.videos.cache = Some(dir.join("video"));
         }
-        let white = share.white();
+        let _ = share.white();
+        let white_tex = Texture::from_levels(
+            gl,
+            TextureFormat::Rgba8,
+            &[(1, 1, &[255, 255, 255, 255])],
+            Sampling::default(),
+        )?;
+        let blit =
+            Program::link_uncached(gl, BLIT_VERTEX, BLIT_FRAGMENT).map_err(|e| LoadError(e.to_string()))?;
+        let mut blit_transform = None;
+        let mut blit_alpha = None;
+        blit.bind();
+        for uniform in &blit.uniforms {
+            match uniform.name.as_str() {
+                "u_Transform" => blit_transform = Some(uniform.clone()),
+                "u_Alpha" => blit_alpha = Some(uniform.clone()),
+                "u_Texture" => blit.set_sampler(uniform, 0),
+                _ => {}
+            }
+        }
+        let allow_hdr = options.allow_hdr.unwrap_or(!software);
+        let allow_bloom = options.allow_bloom.unwrap_or(!software);
+        let effect_scale = options.effect_scale.unwrap_or(if software { 0.5 } else { 1.0 }).clamp(0.25, 1.0);
         Ok(Self {
             gl: gl.clone(),
             pool: TargetPool::new(gl),
             fullscreen: Mesh::fullscreen(gl)?,
-            blit: Program::link(gl, BLIT_VERTEX, BLIT_FRAGMENT).map_err(|e| LoadError(e.to_string()))?,
-            white,
+            blit,
+            blit_transform,
+            blit_alpha,
+            white_tex,
             share,
             listener: audio::Listener::new(),
             media: audio::Media::default(),
+            allow_hdr,
+            allow_bloom,
+            effect_scale,
             assets: options.assets.or_else(locate::assets),
         })
     }
@@ -346,9 +466,63 @@ impl Engine {
         &self.gl
     }
 
+    /// The shared resource cache (textures, shaders, videos, fonts).
+    pub fn share(&self) -> &Share {
+        &self.share
+    }
+
+    /// Mutable access to the shared resource cache.
+    pub fn share_mut(&mut self) -> &mut Share {
+        &mut self.share
+    }
+
+    /// Mutable access to the shared render-target pool (for daemon staging / ghost targets).
+    pub fn pool(&mut self) -> &mut TargetPool {
+        &mut self.pool
+    }
+
+    /// Updates the explicit maximum texture side live (`0` selects automatic output-based capping).
+    pub fn set_max_texture_side(&mut self, max_side: u32) {
+        self.share.max_texture_side = max_side;
+    }
+
+    /// Updates the automatic maximum texture side used when `max_texture_side == 0`.
+    pub fn set_auto_max_texture_side(&mut self, max_side: u32) {
+        self.share.auto_max_texture_side = max_side;
+    }
+
+    /// Updates whether decoded color textures use S3TC GPU compression on hardware GPUs.
+    pub fn set_compress_textures(&mut self, compress: bool) {
+        self.share.compress_textures = compress;
+    }
+
+    /// Advances `wallpaper` simulation once for `input` (shared across multi-output draws).
+    pub fn step_wallpaper(&mut self, wallpaper: &mut Wallpaper, input: &FrameInput) -> f32 {
+        wallpaper.step(self, input)
+    }
+
+    /// Draws an already-stepped `wallpaper` into `to` (`None`: the current surface) of `size`.
+    /// Call [`end_frame`](Self::end_frame) once per render round after all outputs are drawn.
+    pub fn draw_wallpaper(
+        &mut self,
+        wallpaper: &mut Wallpaper,
+        input: &FrameInput,
+        to: Option<glow::Framebuffer>,
+        size: (u32, u32),
+        force: bool,
+    ) -> bool {
+        wallpaper.draw_stepped(self, input, to, size, force)
+    }
+
+    /// Advances the render-target pool's frame counter and evicts stale/over-budget idle buffers.
+    /// Call once per daemon render round rather than once per output.
+    pub fn end_frame(&mut self) {
+        self.pool.end_frame();
+    }
+
     /// The white 1x1 texture as a plain texture.
     pub(crate) fn white(&self) -> &Texture {
-        &self.white.texture
+        &self.white_tex
     }
 
     /// Opens a wallpaper folder: its project and its files stacked on the stock assets.
@@ -393,7 +567,10 @@ impl Engine {
                 project.kind.name()
             )));
         }
-        let scene = SceneInstance::build(self, &files, project, viewport, values)?;
+        if self.share.auto_max_texture_side == 0 {
+            self.share.auto_max_texture_side = viewport.width.max(viewport.height).max(1024);
+        }
+        let scene = SceneInstance::build(self, Rc::new(files), project, viewport, values)?;
         self.share.sweep();
         Ok(scene)
     }
@@ -436,7 +613,10 @@ impl Engine {
                 self.load(&target, viewport, &merged)
             }
             Kind::Scene => {
-                let scene = SceneInstance::build(self, &files, project, viewport, values)?;
+                if self.share.auto_max_texture_side == 0 {
+                    self.share.auto_max_texture_side = viewport.width.max(viewport.height).max(1024);
+                }
+                let scene = SceneInstance::build(self, Rc::new(files), project, viewport, values)?;
                 self.share.sweep();
                 Ok(Wallpaper::Scene(Box::new(scene)))
             }

@@ -12,8 +12,10 @@ pub mod puppet;
 mod texture;
 
 pub use archive::Archive;
-pub use files::{Files, Located};
-pub use texture::{Image, Mip, PixelFormat, Pixels, SpriteFrame, SpriteSheet, TextureError, TextureFile};
+pub use files::{FileHandle, Files, Located};
+pub use texture::{
+    Image, Mip, MipData, PixelFormat, Pixels, SpriteFrame, SpriteSheet, TextureError, TextureFile,
+};
 
 /// FNV-1a: the hash behind cache identities. Stable across runs and machines,
 /// which the default hasher is not.

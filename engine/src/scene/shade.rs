@@ -102,7 +102,8 @@ pub(crate) enum Feed {
 /// A pass ready to draw.
 pub(crate) struct Shade {
     pub(crate) program: Rc<Program>,
-    pub(crate) samplers: Vec<(Uniform, u32, TextureRef)>,
+    /// `(uniform, unit, source)`: `uniform` is `None` when `Program::reflect` already bound `g_Texture<N>`.
+    pub(crate) samplers: Vec<(Option<Uniform>, u32, TextureRef)>,
     pub(crate) feeds: Vec<(Uniform, Feed)>,
     /// The pass's constants by the name materials give them, with the feed each is.
     pub(crate) constants: Vec<(String, usize)>,
@@ -112,9 +113,32 @@ pub(crate) struct Shade {
     pub(crate) wants_audio: bool,
     /// The pass reads a blurred copy of the scene behind it.
     pub(crate) wants_reflection: bool,
+    /// The pass reads `g_Time`.
+    pub(crate) uses_time: bool,
+    /// The pass reads `g_Daytime`.
+    pub(crate) uses_daytime: bool,
+    /// The pass reads `g_PointerPosition` or `g_ParallaxPosition`.
+    pub(crate) uses_pointer: bool,
+    /// The pass samples an animated spritesheet texture.
+    pub(crate) has_spritesheet: bool,
+    /// The pass samples a video texture.
+    pub(crate) has_video: bool,
 }
 
 impl Shade {
+    /// Drops GPU handles for textures sampled by this pass (`min_idle = Some((now, age))`
+    /// evicts only textures unused for at least `age` seconds; `None` evicts all).
+    pub(crate) fn evict_textures(&self, min_idle: Option<(f64, f64)>) {
+        for (_, _, source) in &self.samplers {
+            if let TextureRef::Shared(shared) = source {
+                match min_idle {
+                    Some((now, max_age)) => shared.evict_if_idle(now, max_age),
+                    None => shared.evict(),
+                }
+            }
+        }
+    }
+
     /// The current value of the constant `feed` is.
     pub(crate) fn constant<'a>(&'a self, feed: usize, values: &'a [Vec<f32>]) -> &'a [f32] {
         match self.feeds.get(feed) {
@@ -180,6 +204,8 @@ pub(crate) struct PassInput<'a> {
     /// Uniforms fed from slots of the value table that something else fills each
     /// frame (a puppet's bones), by name.
     pub(crate) slots: &'a [(&'static str, usize)],
+    /// Defer pixel decode/upload for textures of initially hidden layers.
+    pub(crate) lazy: bool,
 }
 
 /// How many floats a uniform of this GL type takes per element.
@@ -270,7 +296,7 @@ impl Shade {
     /// uniform the driver kept where its value will come from.
     pub(crate) fn compile(
         share: &mut Share,
-        files: &Files,
+        files: &Rc<Files>,
         input: &PassInput<'_>,
         bindings: &mut Bindings,
     ) -> Result<Self, String> {
@@ -283,46 +309,43 @@ impl Shade {
             input.textures.len().max(pair.declared.samplers.iter().map(|s| s.slot + 1).max().unwrap_or(0));
         let mut textures: Vec<Option<TextureRef>> = Vec::with_capacity(slots);
         let mut bound = Vec::with_capacity(slots);
-        let mut wants_background = false;
         for slot in 0..slots {
             let declared = pair.declared.samplers.iter().find(|s| s.slot == slot);
-            let resolve =
-                |share: &mut Share, name: &str, wants_background: &mut bool| -> Option<TextureRef> {
-                    if name == "_rt_FullFrameBuffer" {
-                        *wants_background = true;
-                        return Some(TextureRef::Background);
+            let resolve = |share: &mut Share, name: &str| -> Option<TextureRef> {
+                if name == "_rt_FullFrameBuffer" {
+                    return Some(TextureRef::Background);
+                }
+                if name == "_rt_MipMappedFrameBuffer" {
+                    return Some(TextureRef::Reflection);
+                }
+                if let Some(rest) = name.strip_prefix("_rt_imageLayerComposite_") {
+                    // `<id>_a`: the picture of layer <id> after its effects.
+                    return rest.split('_').next().and_then(|id| id.parse().ok()).map(TextureRef::Layer);
+                }
+                if name.starts_with("_rt_") || name.starts_with("_alias_") {
+                    return input.buffers.iter().position(|b| b == name).map(TextureRef::Buffer);
+                }
+                let loaded =
+                    if input.lazy { share.texture_lazy(files, name) } else { share.texture(files, name) };
+                match loaded {
+                    Ok(Loaded::Picture(texture)) => Some(TextureRef::Shared(texture)),
+                    Ok(Loaded::Video(video)) => Some(TextureRef::Video(video)),
+                    Err(why) => {
+                        log::warn!("{why}");
+                        None
                     }
-                    if name == "_rt_MipMappedFrameBuffer" {
-                        return Some(TextureRef::Reflection);
-                    }
-                    if let Some(rest) = name.strip_prefix("_rt_imageLayerComposite_") {
-                        // `<id>_a`: the picture of layer <id> after its effects.
-                        return rest.split('_').next().and_then(|id| id.parse().ok()).map(TextureRef::Layer);
-                    }
-                    if name.starts_with("_rt_") || name.starts_with("_alias_") {
-                        return input.buffers.iter().position(|b| b == name).map(TextureRef::Buffer);
-                    }
-                    match share.texture(files, name) {
-                        Ok(Loaded::Picture(texture)) => Some(TextureRef::Shared(texture)),
-                        Ok(Loaded::Video(video)) => Some(TextureRef::Video(video)),
-                        Err(why) => {
-                            log::warn!("{why}");
-                            None
-                        }
-                    }
-                };
+                }
+            };
             let chosen = match input.textures.get(slot).unwrap_or(&TextureChoice::Default) {
                 TextureChoice::Previous => Some(TextureRef::Previous),
                 TextureChoice::Buffer(index) => Some(TextureRef::Buffer(*index)),
                 TextureChoice::Text(surface) => Some(TextureRef::Text(surface.clone())),
-                TextureChoice::Named(name) => resolve(share, name, &mut wants_background),
+                TextureChoice::Named(name) => resolve(share, name),
                 TextureChoice::Default => None,
             };
             bound.push(chosen.is_some());
             let chosen = chosen.or_else(|| {
-                declared
-                    .and_then(|d| d.default.as_deref())
-                    .and_then(|name| resolve(share, name, &mut wants_background))
+                declared.and_then(|d| d.default.as_deref()).and_then(|name| resolve(share, name))
             });
             textures.push(chosen);
         }
@@ -381,13 +404,14 @@ impl Shade {
                 uniform.kind,
                 glow::SAMPLER_2D | glow::SAMPLER_3D | glow::SAMPLER_CUBE | glow::SAMPLER_2D_SHADOW
             ) {
-                let unit: u32 =
-                    uniform.name.strip_prefix("g_Texture").and_then(|n| n.parse().ok()).unwrap_or(0);
+                let parsed = uniform.name.strip_prefix("g_Texture").and_then(|n| n.parse::<u32>().ok());
+                let unit = parsed.unwrap_or(0);
+                let prebound = parsed.is_some_and(|u| u < 16);
                 let texture = textures
                     .get_mut(unit as usize)
                     .and_then(Option::take)
                     .unwrap_or_else(|| TextureRef::Shared(share.white()));
-                samplers.push((uniform.clone(), unit, texture));
+                samplers.push(((!prebound).then(|| uniform.clone()), unit, texture));
                 continue;
             }
             let count = components(uniform.kind) * uniform.count.max(1) as usize;
@@ -422,7 +446,29 @@ impl Shade {
             };
             feeds.push((uniform.clone(), feed));
         }
+        let wants_background = samplers.iter().any(|(_, _, source)| matches!(source, TextureRef::Background));
         let wants_reflection = samplers.iter().any(|(_, _, source)| matches!(source, TextureRef::Reflection));
-        Ok(Self { program, samplers, feeds, constants, wants_background, wants_audio, wants_reflection })
+        let uses_time = feeds.iter().any(|(_, feed)| matches!(feed, Feed::Time));
+        let uses_daytime = feeds.iter().any(|(_, feed)| matches!(feed, Feed::Daytime));
+        let uses_pointer =
+            feeds.iter().any(|(_, feed)| matches!(feed, Feed::PointerPosition | Feed::ParallaxPosition));
+        let has_spritesheet = samplers
+            .iter()
+            .any(|(_, _, source)| matches!(source, TextureRef::Shared(t) if t.sprites.is_some()));
+        let has_video = samplers.iter().any(|(_, _, source)| matches!(source, TextureRef::Video(_)));
+        Ok(Self {
+            program,
+            samplers,
+            feeds,
+            constants,
+            wants_background,
+            wants_audio,
+            wants_reflection,
+            uses_time,
+            uses_daytime,
+            uses_pointer,
+            has_spritesheet,
+            has_video,
+        })
     }
 }

@@ -69,6 +69,17 @@ impl VideoInstance {
         }
     }
 
+    /// Creates a video wallpaper instance directly over a software [`SharedVideo`] stream,
+    /// without requiring an [`Engine`] or OpenGL context.
+    pub fn open_sw(project: Project, stream: SharedVideo) -> Self {
+        Self::new(project, stream)
+    }
+
+    /// The underlying shared stream.
+    pub fn stream(&self) -> &SharedVideo {
+        &self.hold.stream
+    }
+
     /// The wallpaper's `project.json`.
     pub fn project(&self) -> &Project {
         &self.project
@@ -79,9 +90,19 @@ impl VideoInstance {
         self.hold.stream.borrow().ended()
     }
 
+    /// How the video fills an output of another shape.
+    pub fn fill(&self) -> Fill {
+        self.fill
+    }
+
     /// Changes how the video fills an output of another shape.
     pub fn set_fill(&mut self, fill: Fill) {
         self.fill = fill;
+    }
+
+    /// Which part of the video the output shows, on top of its fill.
+    pub fn frame(&self) -> crate::Frame {
+        self.frame
     }
 
     /// Changes which part of the video the output shows.
@@ -89,10 +110,26 @@ impl VideoInstance {
         self.frame = frame;
     }
 
+    /// The video's announced native display size `(dwidth, dheight)`, if known.
+    pub fn native_size(&self) -> Option<(u32, u32)> {
+        self.hold.stream.borrow().native_size()
+    }
+
+    /// The video's rendered frame size (after `max_width` capping), if known.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        let stream = self.hold.stream.borrow();
+        stream.size().or_else(|| stream.target_size())
+    }
+
     /// Sets how loud the video is, 0 to 100. Shown on several outputs it is one
     /// video, as loud as it was set last.
     pub fn set_volume(&mut self, volume: f32) {
         self.hold.stream.borrow().set_volume(volume);
+    }
+
+    /// Switches audio track decoding on or off on the underlying stream.
+    pub fn set_audio(&self, on: bool) {
+        self.hold.stream.borrow().set_audio(on);
     }
 
     /// Sets how fast the video plays: 1 as it was made. Shown on several outputs it
@@ -106,6 +143,22 @@ impl VideoInstance {
         self.hold.set_paused(paused);
     }
 
+    /// Polls a software video stream and reports whether this instance has a frame to
+    /// present (a newer frame than last seen, or `force` with a frame ready).
+    pub fn poll_cpu(&mut self, force: bool) -> bool {
+        let mut stream = self.hold.stream.borrow_mut();
+        stream.poll_or_redraw(force);
+        if stream.cpu_frame().is_none() {
+            return false;
+        }
+        let serial = stream.serial();
+        if serial == self.seen && !force {
+            return false;
+        }
+        self.seen = serial;
+        true
+    }
+
     /// Draws the current frame into `to` if it is newer than what this instance drew
     /// last, or if `force` says the destination lost its contents. Returns whether it drew.
     pub fn draw(
@@ -116,7 +169,7 @@ impl VideoInstance {
         force: bool,
     ) -> bool {
         let mut stream = self.hold.stream.borrow_mut();
-        stream.poll();
+        stream.poll_or_redraw(force);
         let serial = stream.serial();
         let (Some(texture), Some(video)) = (stream.texture(), stream.size()) else { return false };
         if serial == self.seen && !force {

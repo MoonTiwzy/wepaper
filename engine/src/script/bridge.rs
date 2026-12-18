@@ -30,6 +30,8 @@ pub(super) struct Bridge {
     unsupported: RefCell<BTreeMap<String, u32>>,
     /// Whether a script registered audio buffers.
     wants_audio: Cell<bool>,
+    /// Whether at least one live (non-cancelled, non-expired) JS timer exists.
+    has_timers: Cell<bool>,
 }
 
 /// The host's loan to the bridge; ends it when dropped.
@@ -90,6 +92,10 @@ impl Bridge {
 
     pub(super) fn wants_audio(&self) -> bool {
         self.wants_audio.get()
+    }
+
+    pub(super) fn has_timers(&self) -> bool {
+        self.has_timers.get()
     }
 
     pub(super) fn unsupported(&self) -> Vec<(String, u32)> {
@@ -328,6 +334,8 @@ pub(super) fn natives<'js>(ctx: &Ctx<'js>, bridge: &Rc<Bridge>) -> rquickjs::Res
     )?;
     let b = Rc::clone(bridge);
     host.set("wantAudio", Function::new(ctx.clone(), move || b.wants_audio.set(true))?)?;
+    let b = Rc::clone(bridge);
+    host.set("setTimers", Function::new(ctx.clone(), move |active: bool| b.has_timers.set(active))?)?;
 
     Ok(host)
 }

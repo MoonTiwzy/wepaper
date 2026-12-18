@@ -1,6 +1,7 @@
 //! What a shader declares: variables, functions, structs and macros, with their kinds.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use super::condition::Conditions;
 use super::kinds::Kind;
@@ -37,7 +38,7 @@ pub(super) struct Macro {
 }
 
 /// Everything the source declares.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Table {
     /// The variables outside functions; `None` for a name declared with two kinds.
     pub globals: HashMap<String, Option<Kind>>,
@@ -100,9 +101,48 @@ fn closing(code: &[Token<'_>], open: usize) -> Option<usize> {
 }
 
 impl Table {
-    /// Reads the declarations of a whole assembled source.
+    /// Reads the declarations of a whole assembled source, reusing a cached scan of
+    /// [`crate::glsl::prelude::common`] when present at the start of `source`.
     pub fn scan(source: &str) -> Self {
+        static PRELUDE: OnceLock<Table> = OnceLock::new();
+        let common = crate::glsl::prelude::common();
+        let (prelude_start, rest_start) = if let Some(rest) = source.strip_prefix("#version 330 core\n") {
+            if rest.starts_with(common) {
+                let ps = "#version 330 core\n".len();
+                (Some(ps), ps + common.len())
+            } else {
+                (None, 0)
+            }
+        } else if source.starts_with(common) {
+            (Some(0), common.len())
+        } else {
+            (None, 0)
+        };
+        let mut table = if let Some(shift) = prelude_start {
+            let mut cached = PRELUDE.get_or_init(|| Self::scan_raw(common, 0)).clone();
+            if shift != 0 {
+                for function in &mut cached.functions {
+                    if let Some((start, end)) = &mut function.body {
+                        *start += shift;
+                        *end += shift;
+                    }
+                }
+            }
+            cached
+        } else {
+            Self::default()
+        };
+        table.scan_into(&source[rest_start..], rest_start);
+        table
+    }
+
+    fn scan_raw(source: &str, base_offset: usize) -> Self {
         let mut table = Self::default();
+        table.scan_into(source, base_offset);
+        table
+    }
+
+    fn scan_into(&mut self, source: &str, base_offset: usize) {
         // What the preprocessor leaves out is no part of the shader the driver compiled.
         let mut conditions = Conditions::default();
         let mut code = Vec::new();
@@ -111,15 +151,14 @@ impl Table {
                 if conditions.compiled() {
                     code.push(token);
                 }
-            } else if !conditions.read(token.text, &table.macros) && conditions.compiled() {
-                table.define(token.text);
+            } else if !conditions.read(token.text, &self.macros) && conditions.compiled() {
+                self.define(token.text);
             }
         }
         let mut at = 0;
         while at < code.len() {
-            at = table.declaration(&code, at);
+            at = self.declaration(&code, at, base_offset);
         }
-        table
     }
 
     /// Reads one `#define`.
@@ -184,7 +223,7 @@ impl Table {
 
     /// Reads the declaration outside functions that starts at `at`; returns where the
     /// next one starts.
-    fn declaration(&mut self, code: &[Token<'_>], mut at: usize) -> usize {
+    fn declaration(&mut self, code: &[Token<'_>], mut at: usize, base_offset: usize) -> usize {
         let start = at;
         while let Some(token) = code.get(at) {
             if token.text == "layout" && code.get(at + 1).is_some_and(|t| t.text == "(") {
@@ -204,7 +243,7 @@ impl Table {
             return skip_statement(code, at.max(start + 1).min(code.len()));
         };
         if code.get(at + 2).is_some_and(|t| t.text == "(") {
-            return self.function(code, kind, name.text, at + 2);
+            return self.function(code, kind, name.text, at + 2, base_offset);
         }
         let mut globals = std::mem::take(&mut self.globals);
         let next = declarators(code, at + 1, &kind, &mut globals);
@@ -235,7 +274,14 @@ impl Table {
     }
 
     /// Reads a function whose parameter list opens at `open`, with its body.
-    fn function(&mut self, code: &[Token<'_>], gives: Kind, name: &str, open: usize) -> usize {
+    fn function(
+        &mut self,
+        code: &[Token<'_>],
+        gives: Kind,
+        name: &str,
+        open: usize,
+        base_offset: usize,
+    ) -> usize {
         let Some(close) = closing(code, open) else { return code.len() };
         let mut params = Vec::new();
         let mut locals = HashMap::new();
@@ -257,7 +303,7 @@ impl Table {
             Some(t) if t.text == "{" => match closing(code, close + 1) {
                 Some(end) => {
                     self.locals(&code[close + 2..end], &mut locals);
-                    (Some((t.start, code[end].end)), end + 1)
+                    (Some((t.start + base_offset, code[end].end + base_offset)), end + 1)
                 }
                 None => (None, code.len()),
             },
@@ -381,5 +427,32 @@ mod tests {
         assert!(table.function_at(source.find("void main").expect("main")).is_none());
         assert_eq!(table.macros["CAST2"].as_ref().map(|m| m.body.as_str()), Some("vec2(x)"));
         assert_eq!(table.kind_of("float3"), Kind::named("vec3"));
+    }
+
+    #[test]
+    fn cached_prelude_scan_matches_full_raw_scan() {
+        let body = "#line 1\nuniform float3 g_Tint;\nfloat3 shade(vec2 uv) {\n\tfloat3 c = g_Tint;\n\treturn max(0.0, c);\n}\n";
+        let strict = format!(
+            "#version 330 core\n{}{}#define FOO 1\n{body}",
+            crate::glsl::prelude::common(),
+            crate::glsl::prelude::FRAGMENT
+        );
+        let lenient = format!("{}{body}", crate::glsl::prelude::common());
+        for assembled in [&strict, &lenient] {
+            let fast = Table::scan(assembled);
+            let raw = Table::scan_raw(assembled, 0);
+            assert_eq!(fast.globals, raw.globals);
+            assert_eq!(fast.macros, raw.macros);
+            assert_eq!(fast.structs, raw.structs);
+            assert_eq!(fast.functions.len(), raw.functions.len());
+            for (a, b) in fast.functions.iter().zip(&raw.functions) {
+                assert_eq!(
+                    (&a.name, &a.gives, &a.params, a.body, &a.locals),
+                    (&b.name, &b.gives, &b.params, b.body, &b.locals)
+                );
+            }
+            let pos = assembled.find("return max(0.0, c)").unwrap();
+            assert_eq!(fast.function_at(pos).map(|f| f.name.as_str()), Some("shade"));
+        }
     }
 }

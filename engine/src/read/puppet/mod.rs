@@ -193,7 +193,7 @@ pub use animation::{Animation, Keyframe, Looping, Track};
 pub use attachments::Attachment;
 pub use layers::{LayerSpec, layers_from_scene};
 pub use mesh::{Part, PuppetVertex, Surface};
-pub use pose::PlayingLayer;
+pub use pose::{PlayingLayer, PoseScratch};
 pub use skeleton::Bone;
 
 use crate::math::Mat4;
@@ -245,6 +245,7 @@ pub struct Puppet {
     pub animations: Vec<Animation>,
     /// Places on the bones other objects hang from.
     pub attachments: Vec<Attachment>,
+    bone_count: usize,
     skinned: bool,
     second_pose: bool,
     rig: Rig,
@@ -312,6 +313,7 @@ impl Puppet {
 
         let rig = Rig::new(&bones, reference.as_deref());
         let second_pose = reference.as_ref().is_some_and(|pose| pose.len() == bones.len());
+        let bone_count = bones.len();
         Ok(Puppet {
             version,
             material,
@@ -322,10 +324,32 @@ impl Puppet {
             bones,
             animations,
             attachments,
+            bone_count,
             skinned,
             second_pose,
             rig,
         })
+    }
+
+    /// Number of bones in the skeleton (remains valid even after [`drop_geometry`](Self::drop_geometry)).
+    pub fn bone_count(&self) -> usize {
+        self.bone_count
+    }
+
+    /// Releases CPU-side mesh geometry (`vertices`, `indices`, `parts`) and unused bone
+    /// strings once the mesh has been uploaded to the GPU. Keeps the skeleton rig,
+    /// animations, attachments, and surface spans intact for posing and drawing.
+    pub fn drop_geometry(&mut self) {
+        self.vertices.clear();
+        self.vertices.shrink_to_fit();
+        self.indices.clear();
+        self.indices.shrink_to_fit();
+        self.parts.clear();
+        self.parts.shrink_to_fit();
+        for bone in &mut self.bones {
+            bone.name = String::new();
+            bone.simulation = String::new();
+        }
     }
 
     /// Whether the mesh follows bones: the vertices carry weights and there is a
@@ -372,6 +396,29 @@ impl Puppet {
         for attachment in &self.attachments {
             let bone = bones.get(attachment.bone).copied().unwrap_or(Mat4::IDENTITY);
             out.push(bone.mul(&attachment.offset));
+        }
+    }
+
+    /// Computes `g_Bones` (12 floats a bone) and optionally attachment transforms in a
+    /// single rig pass, reusing `scratch` to perform zero heap allocations per frame.
+    pub fn pose_into(
+        &self,
+        layers: &[PlayingLayer],
+        scratch: &mut PoseScratch,
+        bones_out: &mut Vec<f32>,
+        attachments_out: Option<&mut Vec<Mat4>>,
+    ) {
+        let posed = self.rig.posed_into(&self.animations, layers, scratch);
+        self.rig.write_skin_matrices(posed, bones_out);
+        if let Some(att_out) = attachments_out {
+            att_out.clear();
+            if !self.attachments.is_empty() {
+                att_out.reserve(self.attachments.len());
+                for attachment in &self.attachments {
+                    let bone = posed.get(attachment.bone).copied().unwrap_or(Mat4::IDENTITY);
+                    att_out.push(bone.mul(&attachment.offset));
+                }
+            }
         }
     }
 

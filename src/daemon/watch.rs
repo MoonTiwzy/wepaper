@@ -21,8 +21,14 @@ pub const STUCK: Duration = Duration::from_secs(30);
 /// The exit status of a daemon that gave up on a stuck loop (EX_SOFTWARE).
 pub const STUCK_STATUS: i32 = 70;
 
-/// How often the loop is looked at.
+/// How often the loop is looked at while working or stopping.
 const EVERY: Duration = Duration::from_millis(200);
+/// How often the loop is looked at while idle: fewer background wakeups.
+const IDLE_EVERY: Duration = Duration::from_millis(1000);
+
+fn sleep_interval(working: bool, leaving: bool) -> Duration {
+    if working || leaving { EVERY } else { IDLE_EVERY }
+}
 
 /// When the loop's current round began, in milliseconds since the watch started, plus
 /// one; zero while the loop waits for something to do.
@@ -74,7 +80,9 @@ impl Watch {
         let start = Instant::now();
         let spawned = std::thread::Builder::new().name("wepaper-watch".into()).spawn(move || {
             loop {
-                std::thread::sleep(EVERY);
+                let busy = WORKING.load(Ordering::Relaxed) != 0;
+                let leaving = LEAVING.load(Ordering::Relaxed) != 0 || signalled.load(Ordering::Relaxed);
+                std::thread::sleep(sleep_interval(busy, leaving));
                 if signalled.load(Ordering::Relaxed) {
                     let _ = LEAVING.compare_exchange(0, now(start), Ordering::Relaxed, Ordering::Relaxed);
                 }
@@ -146,5 +154,13 @@ mod tests {
         assert_eq!(verdict(Some(2 * STUCK), Some(GRACE)), Verdict::Overdue);
         // And it does not wait out the half minute first.
         assert_eq!(verdict(Some(SECOND), Some(GRACE)), Verdict::Overdue);
+    }
+
+    #[test]
+    fn idle_watch_sleeps_longer_than_busy_watch() {
+        assert_eq!(sleep_interval(false, false), IDLE_EVERY);
+        assert_eq!(sleep_interval(true, false), EVERY);
+        assert_eq!(sleep_interval(false, true), EVERY);
+        assert_eq!(sleep_interval(true, true), EVERY);
     }
 }

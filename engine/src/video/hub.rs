@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 
 use crate::gpu::Gl;
 
-use super::stream::{VideoError, VideoOptions, VideoStream, Waker};
+use super::stream::{VideoError, VideoOptions, VideoStream, Waker, is_software_gl};
 use super::transcode::{self, Job, Limits};
 
 /// A stream that several outputs and scenes may be showing.
@@ -25,7 +25,7 @@ struct Playing {
 
 /// Hands out streams, the same one to everybody who asks for the same file.
 pub struct VideoHub {
-    gl: Gl,
+    gl: Option<Gl>,
     streams: HashMap<PathBuf, Playing>,
     waker: Option<Waker>,
     /// Videos over these are re-encoded into `cache`.
@@ -37,16 +37,33 @@ pub struct VideoHub {
 }
 
 impl VideoHub {
-    /// A hub with no streams.
+    /// A hub backed by `gl` (auto-switches to software rendering if `gl` is a software rasterizer).
     pub fn new(gl: &Gl) -> Self {
         Self {
-            gl: gl.clone(),
+            gl: Some(gl.clone()),
             streams: HashMap::new(),
             waker: Waker::new().ok(),
             limits: Limits { max_width: 0, max_fps: 0.0 },
             cache: None,
             options: VideoOptions::default(),
         }
+    }
+
+    /// A pure-CPU hub using `MPV_RENDER_API_TYPE_SW` without any OpenGL or EGL context.
+    pub fn new_sw() -> Self {
+        Self {
+            gl: None,
+            streams: HashMap::new(),
+            waker: Waker::new().ok(),
+            limits: Limits { max_width: 0, max_fps: 0.0 },
+            cache: None,
+            options: VideoOptions { decode_threads: 0, ..VideoOptions::default() },
+        }
+    }
+
+    /// Whether streams opened by this hub use libmpv's software (`MPV_RENDER_API_TYPE_SW`) backend.
+    pub fn is_software(&self) -> bool {
+        self.gl.as_ref().is_none_or(is_software_gl)
     }
 
     /// The stream playing `path`, started if nobody plays it yet. When a cheaper
@@ -63,7 +80,7 @@ impl VideoHub {
         {
             if heard && !playing.heard {
                 playing.heard = true;
-                stream.borrow().set_audio(self.options.audio);
+                stream.borrow().set_audio(sounds(self.options.audio && self.options.volume > 0.0, true));
             }
             return Ok(stream);
         }
@@ -72,19 +89,79 @@ impl VideoHub {
             .as_ref()
             .map(|dir| transcode::cached_path(dir, &key, self.limits))
             .filter(|copy| copy.is_file());
-        let options = VideoOptions { audio: sounds(self.options.audio, heard), ..self.options.clone() };
-        let stream = Rc::new(RefCell::new(VideoStream::open(
-            &self.gl,
-            copy.as_deref().unwrap_or(&key),
-            &options,
-            self.waker.clone(),
-        )?));
-        self.streams.retain(|_, playing| playing.stream.strong_count() > 0);
+        let audio = sounds(self.options.audio && self.options.volume > 0.0, heard);
+        let options = VideoOptions { audio, ..self.options.clone() };
+        let source = copy.as_deref().unwrap_or(&key);
+        let opened = match &self.gl {
+            Some(gl) => VideoStream::open(gl, source, &options, self.waker.clone())?,
+            None => VideoStream::open_sw(source, &options, self.waker.clone())?,
+        };
+        let stream = Rc::new(RefCell::new(opened));
+        self.sweep();
         self.streams.insert(
             key,
             Playing { stream: Rc::downgrade(&stream), settled: copy.is_some(), job: None, heard },
         );
         Ok(stream)
+    }
+
+    /// Updates transcode `limits` and render `max_width` live across active streams.
+    pub fn set_limits(&mut self, limits: Limits, max_width: u32) {
+        self.options.max_width = max_width;
+        let limits_changed = self.limits != limits;
+        self.limits = limits;
+        for playing in self.streams.values_mut() {
+            if let Some(stream) = playing.stream.upgrade() {
+                stream.borrow_mut().set_max_width(max_width);
+            }
+            if limits_changed {
+                playing.settled = false;
+                playing.job = None;
+            }
+        }
+    }
+
+    /// Sets the decoder/transcoder thread cap (`0` = automatic).
+    pub fn set_threads(&mut self, threads: u32) {
+        self.options.decode_threads = threads;
+    }
+
+    /// Drops dead stream entries and stops any abandoned background re-encode immediately.
+    pub fn sweep(&mut self) {
+        self.streams.retain(|_, playing| playing.stream.strong_count() > 0);
+    }
+
+    /// Evicts rendered frame buffers (GPU FBO targets or CPU frames) on all paused streams.
+    /// Returns how many streams freed memory.
+    pub fn trim_paused(&mut self) -> usize {
+        self.sweep();
+        let mut freed = 0;
+        for playing in self.streams.values() {
+            if let Some(stream) = playing.stream.upgrade()
+                && stream.borrow_mut().trim_paused()
+            {
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    /// Drains pending libmpv events across all active streams (keeps paused queues empty).
+    pub fn drain_events(&mut self) {
+        for playing in self.streams.values() {
+            if let Some(stream) = playing.stream.upgrade() {
+                stream.borrow_mut().drain_events();
+            }
+        }
+    }
+
+    /// Total bytes currently held in CPU frame buffers across live software streams.
+    pub fn cpu_bytes(&self) -> u64 {
+        self.streams
+            .values()
+            .filter_map(|playing| playing.stream.upgrade())
+            .map(|stream| stream.borrow().cpu_bytes())
+            .sum()
     }
 
     /// Looks after the cheaper copies: starts re-encoding videos that turned out
@@ -93,9 +170,10 @@ impl VideoHub {
     pub fn optimise(&mut self) -> usize {
         let Some(dir) = self.cache.clone() else { return 0 };
         let limits = self.limits;
+        let threads = self.options.decode_threads;
         let mut running = 0;
         // A video nothing plays any more is forgotten, and its re-encode with it.
-        self.streams.retain(|_, playing| playing.stream.strong_count() > 0);
+        self.sweep();
         for (source, playing) in &mut self.streams {
             let Some(stream) = playing.stream.upgrade() else { continue };
             if let Some(job) = &playing.job {
@@ -122,13 +200,19 @@ impl VideoHub {
             let (Some(width), Some(fps)) = (width, fps) else { continue };
             playing.settled = true;
             if limits.exceeded_by(width, fps) {
+                let cached = transcode::cached_path(&dir, source, limits);
+                if cached.is_file() {
+                    stream.borrow_mut().switch_to(&cached);
+                    log::info!("{} now plays from its optimised copy", source.display());
+                    continue;
+                }
                 log::info!(
                     "{} is {width} wide at {fps:.0} fps: making a copy within {} wide, {:.0} fps",
                     source.display(),
                     limits.max_width,
                     limits.max_fps
                 );
-                playing.job = transcode::start(source, &transcode::cached_path(&dir, source, limits), limits);
+                playing.job = transcode::start(source, &cached, limits, threads);
                 running += usize::from(playing.job.is_some());
             }
         }
@@ -149,7 +233,7 @@ impl VideoHub {
         for stream in self.streams.values().filter_map(|playing| playing.stream.upgrade()) {
             let mut stream = stream.borrow_mut();
             stream.poll();
-            ready &= stream.texture().is_some() || stream.ended();
+            ready &= stream.has_frame() || stream.ended();
         }
         ready
     }
@@ -163,10 +247,11 @@ impl VideoHub {
     pub fn set_sound(&mut self, audio: bool, volume: f32) {
         self.options.audio = audio;
         self.options.volume = volume;
+        let audible = audio && volume > 0.0;
         for playing in self.streams.values() {
             let Some(stream) = playing.stream.upgrade() else { continue };
             let stream = stream.borrow();
-            stream.set_audio(sounds(audio, playing.heard));
+            stream.set_audio(sounds(audible, playing.heard));
             stream.set_volume(volume);
         }
     }
@@ -180,12 +265,23 @@ fn sounds(on: bool, heard: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sounds;
+    use super::{VideoHub, sounds};
 
     #[test]
     fn a_video_used_as_a_picture_stays_silent_when_sound_is_on() {
         assert!(sounds(true, true));
         assert!(!sounds(true, false));
         assert!(!sounds(false, true));
+    }
+
+    #[test]
+    fn software_hub_starts_without_gl() {
+        let mut hub = VideoHub::new_sw();
+        assert!(hub.is_software());
+        assert_eq!(hub.playing(), 0);
+        assert_eq!(hub.cpu_bytes(), 0);
+        assert_eq!(hub.trim_paused(), 0);
+        hub.drain_events();
+        hub.sweep();
     }
 }

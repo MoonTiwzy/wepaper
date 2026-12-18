@@ -16,7 +16,7 @@ mod transcode;
 mod wallpaper;
 
 pub use hub::{SharedVideo, VideoHub};
-pub use stream::{VideoError, VideoOptions, VideoStream, Waker};
+pub use stream::{CpuFrame, VideoError, VideoOptions, VideoStream, Waker};
 pub use transcode::Limits;
 pub(crate) use wallpaper::VideoHold;
 pub use wallpaper::VideoInstance;

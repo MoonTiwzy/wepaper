@@ -12,17 +12,43 @@ use super::convert::{from_json, numbers, to_datum};
 use super::error::{ErrorKind, ScriptError};
 use super::event::{Handler, MediaEvent};
 use super::host::{Datum, Environment};
-use super::runtime::{Binding, Script};
+use super::runtime::{Api, Binding, Script};
 
 /// A frame runs this many timers and promise jobs at most: a script that queues one
 /// from every callback must not hold the frame.
 const JOBS_PER_FRAME: usize = 256;
 
+/// Restored prelude entry points for one context entry.
+pub(super) struct RestoredApi<'js> {
+    pub(super) object: Object<'js>,
+    pub(super) environment: Function<'js>,
+    pub(super) audio: Function<'js>,
+    pub(super) tick: Function<'js>,
+    pub(super) next_timer: Function<'js>,
+    pub(super) update: Function<'js>,
+    pub(super) event: Function<'js>,
+    pub(super) value: Function<'js>,
+}
+
+impl<'js> RestoredApi<'js> {
+    pub(super) fn restore(api: &Api, ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        Ok(Self {
+            object: api.object.clone().restore(ctx)?,
+            environment: api.environment.clone().restore(ctx)?,
+            audio: api.audio.clone().restore(ctx)?,
+            tick: api.tick.clone().restore(ctx)?,
+            next_timer: api.next_timer.clone().restore(ctx)?,
+            update: api.update.clone().restore(ctx)?,
+            event: api.event.clone().restore(ctx)?,
+            value: api.value.clone().restore(ctx)?,
+        })
+    }
+}
+
 /// The inside of one call on the runtime: the context is entered and the host is lent.
 pub(super) struct Session<'a, 'js> {
     pub(super) ctx: Ctx<'js>,
-    pub(super) api: Object<'js>,
-    pub(super) update: Function<'js>,
+    pub(super) api: RestoredApi<'js>,
     pub(super) scripts: &'a mut Vec<Script>,
     pub(super) bridge: &'a Bridge,
     pub(super) budget: Duration,
@@ -36,6 +62,10 @@ impl<'js> Session<'_, 'js> {
         self.scripts
             .get(index)
             .is_some_and(|script| script.failure.is_none() && script.handlers & handler.bit() != 0)
+    }
+
+    pub(super) fn any_handles(&self, handler: Handler) -> bool {
+        self.scripts.iter().any(|script| script.failure.is_none() && script.handlers & handler.bit() != 0)
     }
 
     pub(super) fn report(&self, message: &str) {
@@ -64,7 +94,18 @@ impl<'js> Session<'_, 'js> {
         result.map_err(|error| describe(&self.ctx, error, timed_out, self.budget))
     }
 
-    /// Calls an entry point of the prelude by name.
+    /// Calls a cached entry-point function with arguments built by `fill`.
+    fn call_cached(
+        &self,
+        function: &Function<'js>,
+        fill: impl FnOnce(&mut Args<'js>) -> rquickjs::Result<()>,
+    ) -> Result<Js<'js>, ScriptError> {
+        let mut args = self.args();
+        fill(&mut args).map_err(|error| describe(&self.ctx, error, false, self.budget))?;
+        self.call(function, args)
+    }
+
+    /// Calls an entry point of the prelude by name (used for cold paths like load/userProperties).
     pub(super) fn entry(
         &self,
         name: &str,
@@ -72,7 +113,7 @@ impl<'js> Session<'_, 'js> {
     ) -> Result<Js<'js>, ScriptError> {
         let mut args = self.args();
         let function =
-            self.api.get::<_, Function>(name).and_then(|function| fill(&mut args).map(|()| function));
+            self.api.object.get::<_, Function>(name).and_then(|function| fill(&mut args).map(|()| function));
         let function = function.map_err(|error| describe(&self.ctx, error, false, self.budget))?;
         self.call(&function, args)
     }
@@ -84,22 +125,6 @@ impl<'js> Session<'_, 'js> {
         fill: impl FnOnce(&mut Args<'js>) -> rquickjs::Result<()>,
     ) -> Option<Js<'js>> {
         self.entry(name, fill).map_err(|error| self.report(&format!("script runtime: {name}: {error}"))).ok()
-    }
-
-    /// Calls an entry point that runs script `index`; a failure disables the script.
-    pub(super) fn run(
-        &mut self,
-        index: usize,
-        name: &str,
-        fill: impl FnOnce(&mut Args<'js>) -> rquickjs::Result<()>,
-    ) -> Option<Js<'js>> {
-        match self.entry(name, fill) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                self.fail(index, error);
-                None
-            }
-        }
     }
 
     pub(super) fn take_environment(&mut self, environment: Environment, advance: bool) {
@@ -114,25 +139,25 @@ impl<'js> Session<'_, 'js> {
             cursor_down,
             ..
         } = environment;
-        let fields = [
-            time,
-            frame_time,
-            time_of_day,
-            canvas_size[0],
-            canvas_size[1],
-            screen_size[0],
-            screen_size[1],
-            cursor_scene[0],
-            cursor_scene[1],
-            cursor_screen[0],
-            cursor_screen[1],
-        ];
-        let ctx = self.ctx.clone();
-        let resized = self.internal("environment", |args| {
-            args.push_arg(numbers(&ctx, &fields)?)?;
-            args.push_arg(cursor_down)?;
-            args.push_arg(advance)
-        });
+        let function = self.api.environment.clone();
+        let resized = self
+            .call_cached(&function, |args| {
+                args.push_arg(time)?;
+                args.push_arg(frame_time)?;
+                args.push_arg(time_of_day)?;
+                args.push_arg(canvas_size[0])?;
+                args.push_arg(canvas_size[1])?;
+                args.push_arg(screen_size[0])?;
+                args.push_arg(screen_size[1])?;
+                args.push_arg(cursor_scene[0])?;
+                args.push_arg(cursor_scene[1])?;
+                args.push_arg(cursor_screen[0])?;
+                args.push_arg(cursor_screen[1])?;
+                args.push_arg(cursor_down)?;
+                args.push_arg(advance)
+            })
+            .map_err(|error| self.report(&format!("script runtime: environment: {error}")))
+            .ok();
         self.resized = resized.and_then(|resized| resized.as_bool()).unwrap_or(false);
         self.environment = Some(environment);
     }
@@ -141,16 +166,24 @@ impl<'js> Session<'_, 'js> {
         if self.bridge.wants_audio()
             && let Some(environment) = &self.environment
         {
-            let samples: Vec<f64> =
-                environment.spectrum.iter().flatten().map(|sample| f64::from(*sample)).collect();
+            let mut samples = [0.0f64; 128];
+            for (dst, &src) in samples.iter_mut().zip(environment.spectrum.iter().flatten()) {
+                *dst = f64::from(src);
+            }
             let ctx = self.ctx.clone();
-            self.internal("audio", |args| args.push_arg(numbers(&ctx, &samples)?));
+            let audio = self.api.audio.clone();
+            if let Err(error) = self.call_cached(&audio, |args| args.push_arg(numbers(&ctx, &samples)?)) {
+                self.report(&format!("script runtime: audio: {error}"));
+            }
         }
-        for _ in 0..JOBS_PER_FRAME {
-            match self.entry("tick", |_| Ok(())) {
-                Ok(more) if more.as_bool() == Some(true) => {}
-                Ok(_) => break,
-                Err(error) => self.timer_failed(error),
+        if self.bridge.has_timers() {
+            let tick = self.api.tick.clone();
+            for _ in 0..JOBS_PER_FRAME {
+                match self.call(&tick, self.args()) {
+                    Ok(more) if more.as_bool() == Some(true) => {}
+                    Ok(_) => break,
+                    Err(error) => self.timer_failed(error),
+                }
             }
         }
         if self.resized {
@@ -169,6 +202,15 @@ impl<'js> Session<'_, 'js> {
             }
         }
         self.bridge.disarm();
+    }
+
+    /// Time remaining until the earliest live timer is due, or `None` when none are active.
+    pub(super) fn next_timer(&self) -> Option<Duration> {
+        if !self.bridge.has_timers() {
+            return None;
+        }
+        let ms = self.api.next_timer.call::<_, f64>(()).ok()?;
+        (ms >= 0.0 && ms.is_finite()).then(|| Duration::from_secs_f64(ms * 1e-3))
     }
 
     /// A timer's callback threw. The timer is gone; the script it belongs to keeps
@@ -225,13 +267,11 @@ impl<'js> Session<'_, 'js> {
     }
 
     pub(super) fn update(&mut self, index: usize, value: &Datum) -> Option<Datum> {
-        let mut args = self.args();
-        let filled = args.push_arg(index).and_then(|()| push_datum(&mut args, value));
-        let update = self.update.clone();
-        let returned = filled
-            .map_err(|error| describe(&self.ctx, error, false, self.budget))
-            .and_then(|()| self.call(&update, args));
-        match returned {
+        let update = self.api.update.clone();
+        match self.call_cached(&update, |args| {
+            args.push_arg(index)?;
+            push_datum(args, value)
+        }) {
             Ok(returned) => to_datum(&returned).filter(|value| *value != Datum::Null),
             Err(error) => {
                 self.fail(index, error);
@@ -248,22 +288,31 @@ impl<'js> Session<'_, 'js> {
         value: &Datum,
         event: Option<Js<'js>>,
     ) -> Option<Datum> {
-        let returned = self.run(index, "value", |args| {
+        let func = self.api.value.clone();
+        match self.call_cached(&func, |args| {
             args.push_arg(index)?;
             args.push_arg(handler as u8)?;
             push_datum(args, value)?;
             args.push_arg(event)
-        })?;
-        to_datum(&returned).filter(|value| *value != Datum::Null)
+        }) {
+            Ok(returned) => to_datum(&returned).filter(|value| *value != Datum::Null),
+            Err(error) => {
+                self.fail(index, error);
+                None
+            }
+        }
     }
 
     /// Calls a handler that is given an event and returns nothing.
     pub(super) fn event(&mut self, index: usize, handler: Handler, payload: Js<'js>) {
-        self.run(index, "event", |args| {
+        let func = self.api.event.clone();
+        if let Err(error) = self.call_cached(&func, |args| {
             args.push_arg(index)?;
             args.push_arg(handler as u8)?;
             args.push_arg(payload)
-        });
+        }) {
+            self.fail(index, error);
+        }
     }
 
     /// `applyUserProperties` and `applyGeneralSettings`: an object of what changed.

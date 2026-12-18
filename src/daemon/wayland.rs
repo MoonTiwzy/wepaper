@@ -7,7 +7,8 @@ use std::ffi::c_void;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_egl::WlEglSurface;
@@ -19,6 +20,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use wepaper_engine::gpu;
 
 use super::settings::Layer;
+use super::shm::{BufferKind, BufferTag, DamageRects, SharedShmChain, ShmChain, ShmSnapshot};
 
 /// The namespace of the layer surfaces: what compositor rules match on.
 pub const NAMESPACE: &str = "wepaper";
@@ -42,6 +44,19 @@ pub struct Sheet {
     // The EGL surface goes before the window it draws to.
     pub egl: Option<gpu::Surface>,
     window: Option<WlEglSurface>,
+    /// Double-buffered `wl_shm` pool in CPU mode.
+    pub shm: Option<ShmChain>,
+    /// Single-slot `wl_shm` snapshot held while paused (GPU swapchain reclamation or CPU pause shrink).
+    pub pause_snapshot: Option<ShmSnapshot>,
+    /// Current buffer dimensions attached to the surface.
+    pub buffer_size: (u32, u32),
+    /// Last `wp_viewport.set_source` applied, to avoid redundant protocol calls and guarantee
+    /// atomic resets whenever `buffer_size` changes.
+    viewport_source: Option<(f64, f64, f64, f64)>,
+    /// Logical size last sent to `wl_surface.set_opaque_region`.
+    opaque_size: (u32, u32),
+    /// Whether this surface currently displays a shared `ShmChain` buffer from another owner.
+    pub shm_shared: bool,
     /// The frames the EGL surface has shown since it was made.
     shown: u32,
 }
@@ -51,6 +66,21 @@ pub struct Sheet {
 const RENEW_AFTER: u32 = 7200;
 
 impl Sheet {
+    /// Whether the compositor has configured a non-zero logical size for this surface.
+    pub fn is_configured(&self) -> bool {
+        self.logical.0 > 0 && self.logical.1 > 0
+    }
+
+    /// Whether `wp_viewporter` is available on this surface.
+    pub fn has_viewport(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    /// Last `wp_viewport.set_source` applied to this surface, if any.
+    pub fn viewport_source(&self) -> Option<(f64, f64, f64, f64)> {
+        self.viewport_source
+    }
+
     /// The size of its buffers in device pixels.
     pub fn pixels(&self) -> (u32, u32) {
         let scaled =
@@ -58,14 +88,77 @@ impl Sheet {
         (scaled(self.logical.0), scaled(self.logical.1))
     }
 
-    /// Makes the buffers match the configured size and scale. Returns whether there is something to draw on.
-    pub fn fit(&mut self, context: &gpu::Context) -> bool {
-        if self.logical.0 == 0 || self.logical.1 == 0 {
+    /// Device pixels scaled by `render_scale` (only when `wp_viewporter` can scale it back up).
+    pub fn render_pixels(&self, render_scale: f32) -> (u32, u32) {
+        let phys = self.pixels();
+        if self.viewport.is_none() {
+            return phys;
+        }
+        scaled_pixels(phys, render_scale)
+    }
+
+    /// Bytes currently mapped in `wl_shm` pools owned by this sheet.
+    pub fn shm_bytes(&self) -> u64 {
+        self.shm.as_ref().map_or(0, ShmChain::bytes)
+            + self.pause_snapshot.as_ref().map_or(0, ShmSnapshot::bytes)
+    }
+
+    /// Marks the full logical surface area opaque so compositors skip blending/overdraw behind it.
+    pub fn ensure_opaque(&mut self, compositor: &wl_compositor::WlCompositor, queue: &QueueHandle<Display>) {
+        if !self.is_configured() || self.opaque_size == self.logical {
+            return;
+        }
+        let region = compositor.create_region(queue, ());
+        region.add(0, 0, self.logical.0 as i32, self.logical.1 as i32);
+        self.surface.set_opaque_region(Some(&region));
+        region.destroy();
+        self.opaque_size = self.logical;
+    }
+
+    /// Updates `wp_viewport` destination and optional in-bounds source rectangle.
+    ///
+    /// Always resets `set_source(-1,-1,-1,-1)` atomically when `buffer_size` changes or when
+    /// `source` is `None`, preventing compositor `out_of_buffer` protocol errors.
+    pub fn apply_viewport(&mut self, buffer_size: (u32, u32), source: Option<(f64, f64, f64, f64)>) {
+        if !self.is_configured() {
+            return;
+        }
+        match &self.viewport {
+            Some(viewport) => {
+                viewport.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+                let valid = valid_viewport_source(buffer_size, source);
+                if buffer_size != self.buffer_size || valid != self.viewport_source {
+                    match valid {
+                        Some((x, y, w, h)) => viewport.set_source(x, y, w, h),
+                        None => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+                    }
+                    self.viewport_source = valid;
+                }
+            }
+            None => self.surface.set_buffer_scale((self.scale_120 / 120).max(1) as i32),
+        }
+    }
+
+    /// Sizes or creates the EGL window surface to `size` pixels (GPU mode).
+    /// Disables vsync once when a fresh EGL surface is created.
+    pub fn fit_gpu(
+        &mut self,
+        context: &gpu::Context,
+        compositor: &wl_compositor::WlCompositor,
+        queue: &QueueHandle<Display>,
+        size: (u32, u32),
+    ) -> bool {
+        if !self.is_configured() {
             return false;
         }
-        let (width, height) = self.pixels();
+        let width = size.0.max(1);
+        let height = size.1.max(1);
         match &self.window {
-            Some(window) => window.resize(width as i32, height as i32, 0, 0),
+            Some(window) => {
+                if self.buffer_size != (width, height) {
+                    window.resize(width as i32, height as i32, 0, 0);
+                }
+            }
             None => {
                 let window = match WlEglSurface::new(self.surface.id(), width as i32, height as i32) {
                     Ok(window) => window,
@@ -77,6 +170,9 @@ impl Sheet {
                 // SAFETY: the window is alive and is dropped after the EGL surface made from it.
                 match unsafe { context.window_surface(window.ptr() as *mut c_void) } {
                     Ok(egl) => {
+                        if context.make_current(Some(&egl)).is_ok() {
+                            context.disable_vsync();
+                        }
                         self.egl = Some(egl);
                         self.window = Some(window);
                     }
@@ -87,17 +183,121 @@ impl Sheet {
                 }
             }
         }
-        match &self.viewport {
-            // The buffer is in device pixels; the viewport says how large it is in logical ones.
-            Some(viewport) => viewport.set_destination(self.logical.0 as i32, self.logical.1 as i32),
-            None => self.surface.set_buffer_scale((self.scale_120 / 120).max(1) as i32),
-        }
+        self.ensure_opaque(compositor, queue);
+        self.apply_viewport((width, height), None);
+        self.buffer_size = (width, height);
         self.resized = false;
         true
     }
-}
 
-impl Sheet {
+    /// Sizes or creates the double-buffered `wl_shm` pool to `size` pixels (CPU mode).
+    pub fn fit_shm(
+        &mut self,
+        shm_global: &wl_shm::WlShm,
+        compositor: &wl_compositor::WlCompositor,
+        queue: &QueueHandle<Display>,
+        head_id: u32,
+        size: (u32, u32),
+    ) -> bool {
+        if !self.is_configured() {
+            return false;
+        }
+        let size = (size.0.max(1), size.1.max(1));
+        if self.shm.as_ref().is_none_or(|chain| chain.size() != size) {
+            match ShmChain::new(shm_global, queue, head_id, BufferKind::Sheet, size.0, size.1) {
+                Ok(chain) => self.shm = Some(chain),
+                Err(error) => {
+                    log::error!("wl_shm surface ({}x{}): {error}", size.0, size.1);
+                    return false;
+                }
+            }
+        }
+        self.shm_shared = false;
+        self.ensure_opaque(compositor, queue);
+        self.resized = false;
+        true
+    }
+
+    /// Commits a `wl_shm` buffer with exact `damage_buffer` rects and atomic viewport updates.
+    ///
+    /// Returns `false` (skipping commit completely) if `damage` is empty, `!force_full`,
+    /// and buffer geometry is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_shm(
+        &mut self,
+        compositor: &wl_compositor::WlCompositor,
+        queue: &QueueHandle<Display>,
+        buffer: &wl_buffer::WlBuffer,
+        buf_size: (u32, u32),
+        source: Option<(f64, f64, f64, f64)>,
+        damage: &DamageRects,
+        force_full: bool,
+        request_frame_id: Option<u32>,
+    ) -> bool {
+        let size_changed = buf_size != self.buffer_size;
+        let valid_source = valid_viewport_source(buf_size, source);
+        let source_changed = valid_source != self.viewport_source;
+        if damage.is_empty() && !force_full && !size_changed && !source_changed {
+            return false;
+        }
+        self.ensure_opaque(compositor, queue);
+        self.apply_viewport(buf_size, valid_source);
+        self.surface.attach(Some(buffer), 0, 0);
+        if force_full || size_changed || source_changed {
+            self.surface.damage_buffer(0, 0, buf_size.0 as i32, buf_size.1 as i32);
+        } else {
+            for rect in damage.as_slice() {
+                self.surface.damage_buffer(rect.x, rect.y, rect.width, rect.height);
+            }
+        }
+        if let Some(id) = request_frame_id {
+            self.surface.frame(queue, id);
+            self.frame_pending = true;
+        }
+        self.surface.commit();
+        self.buffer_size = buf_size;
+        // A newly committed regular buffer supersedes any previous pause snapshot.
+        if self.pause_snapshot.as_ref().is_some_and(|snap| !snap.is_in_use()) {
+            self.pause_snapshot = None;
+        }
+        true
+    }
+
+    /// Replaces any live EGL swapchain or double-buffered `wl_shm` chain with a single frozen
+    /// `wl_shm` snapshot without flicker.
+    ///
+    /// Strictly destroys `self.egl` and `self.window` BEFORE attaching the `wl_shm` buffer,
+    /// which is mandatory on `egl-wayland2` so its `wp_linux_drm_syncobj_surface_v1` wrapper
+    /// is removed prior to the shm commit.
+    pub fn enter_pause_snapshot(
+        &mut self,
+        context: Option<&gpu::Context>,
+        compositor: &wl_compositor::WlCompositor,
+        queue: &QueueHandle<Display>,
+        mut snapshot: ShmSnapshot,
+        source: Option<(f64, f64, f64, f64)>,
+    ) {
+        if let Some(context) = context {
+            let _ = context.make_current(None);
+        }
+        self.egl = None;
+        self.window = None;
+        self.shm = None;
+        self.shm_shared = false;
+        self.shown = 0;
+        self.frame_pending = false;
+
+        self.ensure_opaque(compositor, queue);
+        let size = (snapshot.width(), snapshot.height());
+        self.apply_viewport(size, source);
+        self.surface.attach(Some(snapshot.buffer()), 0, 0);
+        self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        snapshot.mark_committed();
+        self.surface.commit();
+        self.buffer_size = size;
+        self.pause_snapshot = Some(snapshot);
+    }
+
     /// Counts a frame shown. `true` when the surface has shown so many that it is time
     /// to make it anew.
     pub fn shown_one(&mut self) -> bool {
@@ -106,7 +306,7 @@ impl Sheet {
     }
 
     /// Drops the EGL surface and its window, and with them what the driver's library
-    /// held for them; the next [`fit`](Self::fit) makes new ones. The surface must not
+    /// held for them; the next [`fit_gpu`](Self::fit_gpu) makes new ones. The surface must not
     /// be the one the context draws to. What is on screen stays until the next frame.
     pub fn renew(&mut self) {
         self.egl = None;
@@ -120,6 +320,8 @@ impl Drop for Sheet {
     fn drop(&mut self) {
         self.egl = None;
         self.window = None;
+        self.shm = None;
+        self.pause_snapshot = None;
         if let Some(fractional) = &self.fractional {
             fractional.destroy();
         }
@@ -147,22 +349,27 @@ pub struct Head {
     pub pointer: [f32; 2],
     /// Whether the pointer's left button is held over the surface.
     pub pointer_down: bool,
+    /// Pointer position or button state changed since last checked.
+    pub pointer_dirty: bool,
     /// The output was unplugged.
     pub removed: bool,
 }
 
 /// The connection's state: globals and outputs.
 pub struct Display {
-    compositor: wl_compositor::WlCompositor,
+    pub(super) compositor: wl_compositor::WlCompositor,
+    pub(super) shm: Option<wl_shm::WlShm>,
     layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
     viewporter: Option<WpViewporter>,
     fractional: Option<WpFractionalScaleManagerV1>,
     pointer: Option<wl_pointer::WlPointer>,
     /// The output the pointer is over.
-    pointer_on: Option<u32>,
+    pub(super) pointer_on: Option<u32>,
     /// The outputs, in the order they appeared.
     pub heads: Vec<Head>,
-    queue: QueueHandle<Display>,
+    pub(super) queue: QueueHandle<Display>,
+    /// `wl_buffer.release` events for shared CPU pools (`(owner_id, head_id, slot, generation)`).
+    pub(super) released_shared: Vec<(u32, u32, u8, u32)>,
 }
 
 impl Display {
@@ -179,6 +386,7 @@ impl Display {
             .map_err(|_| "the compositor has no wlr-layer-shell: wepaper needs it to be the desktop background (GNOME does not have it)")?;
         let mut display = Display {
             compositor,
+            shm: globals.bind(&handle, 1..=2, ()).ok(),
             layer_shell,
             viewporter: globals.bind(&handle, 1..=1, ()).ok(),
             fractional: globals.bind(&handle, 1..=1, ()).ok(),
@@ -186,6 +394,7 @@ impl Display {
             pointer_on: None,
             heads: Vec::new(),
             queue: handle.clone(),
+            released_shared: Vec::new(),
         };
         // A fractional scale is of no use without the viewport that applies it.
         if display.viewporter.is_none() {
@@ -218,6 +427,7 @@ impl Display {
             sheet: None,
             pointer: [0.5, 0.5],
             pointer_down: false,
+            pointer_dirty: false,
             removed: false,
         });
     }
@@ -271,8 +481,31 @@ impl Display {
             closed: false,
             egl: None,
             window: None,
+            shm: None,
+            pause_snapshot: None,
+            buffer_size: (0, 0),
+            viewport_source: None,
+            opaque_size: (0, 0),
+            shm_shared: false,
             shown: 0,
         });
+    }
+
+    /// Creates a single-shot `wl_shm` snapshot buffer for `head_id` if the compositor exposes `wl_shm`.
+    pub fn create_snapshot(&self, head_id: u32, width: u32, height: u32) -> Result<ShmSnapshot, String> {
+        let shm = self.shm.as_ref().ok_or_else(|| "the compositor has no wl_shm".to_owned())?;
+        ShmSnapshot::new(shm, &self.queue, head_id, width, height)
+    }
+
+    /// Creates a shared double-buffered `wl_shm` pool owned by `owner_id` (for multi-output dedup).
+    pub fn create_shared_shm(
+        &self,
+        owner_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<SharedShmChain, String> {
+        let shm = self.shm.as_ref().ok_or_else(|| "the compositor has no wl_shm".to_owned())?;
+        SharedShmChain::new(shm, &self.queue, owner_id, width, height)
     }
 
     /// Asks the compositor to say when the surface on output `id` wants its next frame.
@@ -433,8 +666,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Display {
                 && sheet.logical.0 > 0
                 && sheet.logical.1 > 0
             {
-                head.pointer =
-                    [(x / f64::from(sheet.logical.0)) as f32, (y / f64::from(sheet.logical.1)) as f32];
+                let next = [(x / f64::from(sheet.logical.0)) as f32, (y / f64::from(sheet.logical.1)) as f32];
+                if head.pointer != next {
+                    head.pointer = next;
+                    head.pointer_dirty = true;
+                }
             }
         };
         match event {
@@ -449,14 +685,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Display {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => place(state, surface_x, surface_y),
             wl_pointer::Event::Leave { .. } => {
                 // A button let go of elsewhere is never heard of: it counts as let go.
-                if let Some(head) = state.pointer_on.take().and_then(|id| state.head(id)) {
+                if let Some(head) = state.pointer_on.take().and_then(|id| state.head(id))
+                    && head.pointer_down
+                {
                     head.pointer_down = false;
+                    head.pointer_dirty = true;
                 }
             }
             wl_pointer::Event::Button { button: LEFT_BUTTON, state: pressed, .. } => {
                 let down = matches!(pressed, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                if let Some(head) = state.pointer_on.and_then(|id| state.head(id)) {
+                if let Some(head) = state.pointer_on.and_then(|id| state.head(id))
+                    && head.pointer_down != down
+                {
                     head.pointer_down = down;
+                    head.pointer_dirty = true;
                 }
             }
             _ => {}
@@ -464,10 +706,107 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Display {
     }
 }
 
+impl Dispatch<wl_buffer::WlBuffer, BufferTag> for Display {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        tag: &BufferTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_buffer::Event::Release) {
+            return;
+        }
+        match tag.kind {
+            BufferKind::Sheet => {
+                if let Some(chain) = state
+                    .head(tag.owner_id)
+                    .and_then(|head| head.sheet.as_mut())
+                    .and_then(|sheet| sheet.shm.as_mut())
+                {
+                    chain.on_release(tag.slot, tag.generation);
+                }
+            }
+            BufferKind::Snapshot => {
+                if let Some(sheet) = state.head(tag.owner_id).and_then(|head| head.sheet.as_mut())
+                    && let Some(snapshot) = sheet.pause_snapshot.as_mut()
+                    && snapshot.on_release(tag.generation)
+                    && (sheet.egl.is_some() || sheet.shm.is_some() || sheet.shm_shared)
+                {
+                    sheet.pause_snapshot = None;
+                }
+            }
+            BufferKind::Shared => {
+                state.released_shared.push((tag.owner_id, tag.head_id, tag.slot, tag.generation));
+            }
+        }
+    }
+}
+
 delegate_noop!(Display: wl_compositor::WlCompositor);
+delegate_noop!(Display: ignore wl_shm::WlShm);
+delegate_noop!(Display: wl_shm_pool::WlShmPool);
 delegate_noop!(Display: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Display: WpViewporter);
 delegate_noop!(Display: WpViewport);
 delegate_noop!(Display: WpFractionalScaleManagerV1);
 delegate_noop!(Display: wl_region::WlRegion);
 delegate_noop!(Display: ignore wl_surface::WlSurface);
+
+/// Scales physical pixel dimensions by `render_scale` (`0.25..=1.0`), rounding down to
+/// even dimensions (at least 2 px, never exceeding `phys`).
+pub fn scaled_pixels(phys: (u32, u32), render_scale: f32) -> (u32, u32) {
+    if render_scale >= 0.999 || !render_scale.is_finite() {
+        return phys;
+    }
+    let s = render_scale.clamp(0.25, 1.0);
+    let w = (((phys.0 as f32 * s).round() as u32) & !1).max(2).min(phys.0.max(1));
+    let h = (((phys.1 as f32 * s).round() as u32) & !1).max(2).min(phys.1.max(1));
+    (w, h)
+}
+
+/// Validates a `wp_viewport.set_source` rectangle against `buffer_size` to guarantee the
+/// compositor can never raise `wp_viewport::out_of_buffer`.
+pub fn valid_viewport_source(
+    buffer_size: (u32, u32),
+    source: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    source.filter(|&(x, y, w, h)| {
+        x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && x >= 0.0
+            && y >= 0.0
+            && w > 0.0
+            && h > 0.0
+            && x + w <= f64::from(buffer_size.0)
+            && y + h <= f64::from(buffer_size.1)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_pixels_clamps_and_stays_even() {
+        assert_eq!(scaled_pixels((2560, 1440), 1.0), (2560, 1440));
+        assert_eq!(scaled_pixels((2560, 1440), 0.75), (1920, 1080));
+        assert_eq!(scaled_pixels((2560, 1440), 0.5), (1280, 720));
+        assert_eq!(scaled_pixels((2560, 1440), 0.25), (640, 360));
+        assert_eq!(scaled_pixels((2560, 1440), 0.1), (640, 360));
+        let (w, h) = scaled_pixels((1920, 1080), 0.7);
+        assert_eq!((w % 2, h % 2), (0, 0));
+    }
+
+    #[test]
+    fn viewport_source_rejects_out_of_bounds_rects() {
+        assert!(valid_viewport_source((1280, 720), Some((0.0, 0.0, 1280.0, 720.0))).is_some());
+        assert!(valid_viewport_source((1280, 720), Some((10.0, 0.0, 1271.0, 720.0))).is_none());
+        assert!(valid_viewport_source((1280, 720), Some((-1.0, 0.0, 100.0, 100.0))).is_none());
+        assert!(valid_viewport_source((1280, 720), Some((0.0, 0.0, 0.0, 100.0))).is_none());
+        assert!(valid_viewport_source((1280, 720), None).is_none());
+    }
+}

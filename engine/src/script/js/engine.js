@@ -39,11 +39,30 @@
 
 	// Timers run on the scene's clock, so a paused wallpaper pauses them too.
 	const timers = [];
+	const syncTimers = () => {
+		let alive = false;
+		for (let i = 0; i < timers.length; i++) {
+			if (!timers[i].dead) {
+				alive = true;
+				break;
+			}
+		}
+		host.setTimers(alive);
+	};
 	const schedule = (callback, delay, repeats) => {
 		const wait = Math.max(0, Number(delay) || 0);
-		const timer = { due: env.time * 1000 + wait, every: repeats ? wait : -1, run: callback, owner: we.current, frame: -1, dead: typeof callback !== 'function' };
+		const dead = typeof callback !== 'function';
+		const timer = { due: env.time * 1000 + wait, every: repeats ? wait : -1, run: callback, owner: we.current, frame: -1, dead };
 		timers.push(timer);
-		return () => { timer.dead = timer.cancelled = true; };
+		if (!dead) host.setTimers(true);
+		return () => {
+			if (!timer.dead) {
+				timer.dead = timer.cancelled = true;
+				syncTimers();
+			} else {
+				timer.cancelled = true;
+			}
+		};
 	};
 	const cancel = (handle) => {
 		if (typeof handle === 'function') handle();
@@ -66,9 +85,23 @@
 			we.current = timer.owner;
 			timer.run();
 			timer.dead = timer.every < 0 || timer.cancelled === true;
+			if (!timer.dead) host.setTimers(true);
 			return true;
 		}
+		host.setTimers(timers.length > 0);
 		return false;
+	};
+
+	// Milliseconds until the next live timer is due, or -1 if none remain.
+	we.nextTimer = () => {
+		let earliest = Infinity;
+		for (let i = 0; i < timers.length; i++) {
+			const timer = timers[i];
+			if (timer.dead) continue;
+			if (timer.due < earliest) earliest = timer.due;
+		}
+		if (earliest === Infinity) return -1;
+		return Math.max(0, earliest - env.time * 1000);
 	};
 
 	const buffers = [];

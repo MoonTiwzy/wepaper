@@ -88,6 +88,8 @@ pub struct ParticleSystem {
     /// The most particles alive at once from one source.
     per_source: u32,
     sources: Vec<Source>,
+    /// One past the highest index in `sources` whose `lasts != Lasts::Free`.
+    active_sources_hi: usize,
     /// `sources.len() * def.emitters.len()` schedules, by source then emitter.
     emitting: Vec<Emitting>,
     next_id: u64,
@@ -116,6 +118,7 @@ impl ParticleSystem {
     pub fn new(def: Rc<ParticleDef>, seed: u64) -> Self {
         let mut system = Self::with_sources(def, seed, 1, [1.0; 3]);
         system.sources[0].lasts = Lasts::Forever;
+        system.active_sources_hi = 1;
         system
     }
 
@@ -132,6 +135,7 @@ impl ParticleSystem {
             capacity,
             per_source: per_source as u32,
             sources: vec![Source::FREE; sources],
+            active_sources_hi: 0,
             emitting: vec![Emitting::default(); sources * def.emitters.len()],
             next_id: 0,
             clock: 0.0,
@@ -184,6 +188,7 @@ impl ParticleSystem {
         if child.kind == ChildKind::Static {
             system.sources[0].lasts = Lasts::Forever;
             system.sources[0].origin = child.origin;
+            system.active_sources_hi = 1;
         }
         if child.kind == ChildKind::EventDeath && !self.records_deaths {
             self.records_deaths = true;
@@ -228,6 +233,46 @@ impl ParticleSystem {
     /// How many particles are alive, not counting children.
     pub fn alive(&self) -> usize {
         self.particles.len()
+    }
+
+    /// Whether this system or any attached child tracks the pointer via a control point.
+    pub fn uses_pointer(&self) -> bool {
+        self.def.uses_pointer() || self.children.iter().any(|child| child.system.uses_pointer())
+    }
+
+    /// Whether the system (and all children) has no live particles and cannot emit any
+    /// more under its current emitters and instance factors.
+    pub fn is_settled(&self) -> bool {
+        if !self.prewarmed || !self.particles.is_empty() {
+            return false;
+        }
+        if !self.children.iter().all(|child| child.system.is_settled()) {
+            return false;
+        }
+        let emitters = &self.def.emitters;
+        if emitters.is_empty() || self.def.instance.count <= 0.0 || self.def.instance.rate <= 0.0 {
+            return true;
+        }
+        let count = emitters.len();
+        for (source_index, source) in self.sources[..self.active_sources_hi].iter().enumerate() {
+            if !source.emits() {
+                continue;
+            }
+            for (emitter_index, emitter) in emitters.iter().enumerate() {
+                let Some(schedule) = self.emitting.get(source_index * count + emitter_index) else {
+                    continue;
+                };
+                if emitter.instantaneous > 0 && !schedule.burst_done {
+                    return false;
+                }
+                if emitter.rate > 0.0
+                    && (emitter.duration <= 0.0 || schedule.elapsed - emitter.delay <= emitter.duration)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The live particles, oldest first. Positions are as [`Particle::position`] says;
@@ -312,10 +357,13 @@ impl ParticleSystem {
             kept += 1;
         }
         self.particles.truncate(kept);
-        for source in &mut self.sources {
+        for source in &mut self.sources[..self.active_sources_hi] {
             if source.lasts == Lasts::Ended && source.alive == 0 {
                 *source = Source::FREE;
             }
+        }
+        while self.active_sources_hi > 0 && self.sources[self.active_sources_hi - 1].lasts == Lasts::Free {
+            self.active_sources_hi -= 1;
         }
     }
 
@@ -324,8 +372,8 @@ impl ParticleSystem {
         self.born_from = self.particles.len();
         let def = Rc::clone(&self.def);
         let count = def.instance.count;
-        let burst_only = def.emitters.iter().all(Emitter::is_burst_only);
-        for source_index in 0..self.sources.len() {
+        let burst_only = def.burst_only;
+        for source_index in 0..self.active_sources_hi {
             if !self.sources[source_index].emits() {
                 continue;
             }
@@ -426,11 +474,20 @@ impl ParticleSystem {
         for particle in &mut self.particles {
             // A document can drive a particle to infinity (runaway drag, a force at a
             // singular point). Such a particle is put out instead of poisoning the batch.
-            let sum =
-                particle.position.iter().chain(&particle.velocity).chain(&particle.rotation).sum::<f32>()
-                    + particle.now_size
-                    + particle.now_alpha
-                    + particle.now_color.iter().sum::<f32>();
+            let sum = particle.position[0]
+                + particle.position[1]
+                + particle.position[2]
+                + particle.velocity[0]
+                + particle.velocity[1]
+                + particle.velocity[2]
+                + particle.rotation[0]
+                + particle.rotation[1]
+                + particle.rotation[2]
+                + particle.now_size
+                + particle.now_alpha
+                + particle.now_color[0]
+                + particle.now_color[1]
+                + particle.now_color[2];
             if !sum.is_finite() {
                 let (seed, id, source, trail) = (particle.seed, particle.id, particle.source, particle.trail);
                 *particle = Particle {
@@ -516,7 +573,8 @@ impl ParticleSystem {
                                 .open(add(place(particle), child.origin), Lasts::WithParticle(particle.id));
                         }
                     }
-                    for source in &mut child.system.sources {
+                    let hi = child.system.active_sources_hi;
+                    for source in &mut child.system.sources[..hi] {
                         let Lasts::WithParticle(id) = source.lasts else { continue };
                         match particles.binary_search_by_key(&id, |particle| particle.id) {
                             Ok(index) => source.origin = add(place(&particles[index]), child.origin),
@@ -535,6 +593,9 @@ impl ParticleSystem {
     fn open(&mut self, origin: Vec3, lasts: Lasts) {
         let Some(index) = self.sources.iter().position(|source| source.lasts == Lasts::Free) else { return };
         self.sources[index] = Source { origin, lasts, ..Source::FREE };
+        if index >= self.active_sources_hi {
+            self.active_sources_hi = index + 1;
+        }
         let emitters = self.def.emitters.len();
         for schedule in self.emitting.iter_mut().skip(index * emitters).take(emitters) {
             *schedule = Emitting::default();
@@ -565,4 +626,31 @@ fn control_points(
         };
     }
     points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_only_system_settles_after_particles_expire() {
+        let doc = wepaper_json::parse(
+            r#"{"material":"m.json","maxcount":10,
+                "emitter":[{"name":"boxrandom","instantaneous":4,"rate":0}],
+                "initializer":[{"name":"lifetimerandom","min":0.2,"max":0.2}]}"#,
+        )
+        .unwrap();
+        let def = Rc::new(ParticleDef::parse(&doc).unwrap());
+        let mut system = ParticleSystem::new(def, 1);
+        let env = Environment::default();
+        assert!(!system.is_settled(), "not prewarmed yet");
+        system.advance(0.05, &env);
+        assert_eq!(system.alive(), 4);
+        assert!(!system.is_settled());
+        for _ in 0..5 {
+            system.advance(0.05, &env);
+        }
+        assert_eq!(system.alive(), 0);
+        assert!(system.is_settled());
+    }
 }

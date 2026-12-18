@@ -28,8 +28,11 @@ use super::bindings::Bindings;
 use super::draw::{Frame, LayerState, apply};
 use super::shade::{PassInput, Shade, TextureChoice};
 
-/// What the frame of an HDR scene and its buffers are kept in.
-pub(crate) const FORMAT: TextureFormat = TextureFormat::Rgba16F;
+/// What the frame, background, reflection and bloom of an HDR scene are kept in (no alpha needed, 4 B/px).
+pub(crate) const SCENE_FORMAT: TextureFormat = TextureFormat::R11fG11fB10f;
+
+/// What individual layer effect chains of an HDR scene are kept in (keeps alpha, 8 B/px).
+pub(crate) const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16F;
 
 /// The passes of the glow of an HDR scene.
 pub(crate) struct HdrBloom {
@@ -59,26 +62,45 @@ fn spread(scatter: f32, iterations: u32) -> f32 {
     (0..iterations.max(1)).map(|level| scatter.max(0.0).powi(level as i32)).sum::<f32>().max(1e-6)
 }
 
+/// Maximum mip levels kept on the stack for HDR bloom.
+const MAX_LEVELS: usize = 16;
+
+/// Stack-allocated level sizes for the glow pyramid.
+struct Levels {
+    items: [(u32, u32); MAX_LEVELS],
+    len: usize,
+}
+
+impl std::ops::Deref for Levels {
+    type Target = [(u32, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
+}
+
 /// The sizes the glow is taken down through: half the frame's, then each half the
 /// one before, `iterations` of them at most and none smaller than a pixel.
-fn levels(size: (u32, u32), iterations: u32) -> Vec<(u32, u32)> {
-    let mut levels = Vec::new();
+fn levels(size: (u32, u32), iterations: u32) -> Levels {
+    let mut items = [(0, 0); MAX_LEVELS];
+    let mut len = 0;
     let (mut width, mut height) = size;
-    for _ in 0..iterations {
+    for _ in 0..iterations.min(MAX_LEVELS as u32) {
         if width <= 1 && height <= 1 {
             break;
         }
         (width, height) = ((width / 2).max(1), (height / 2).max(1));
-        levels.push((width, height));
+        items[len] = (width, height);
+        len += 1;
     }
-    levels
+    Levels { items, len }
 }
 
 impl HdrBloom {
     /// The glow's passes, from the stock shaders, set as the scene says.
     pub(crate) fn build(
         engine: &mut Engine,
-        files: &Files,
+        files: &std::rc::Rc<Files>,
         bindings: &mut Bindings,
         settings: &BloomHdr,
     ) -> Result<Self, String> {
@@ -98,7 +120,15 @@ impl HdrBloom {
             Shade::compile(
                 &mut engine.share,
                 files,
-                &PassInput { shader, textures, combos: &combos, constants, buffers: &[], slots: &[] },
+                &PassInput {
+                    shader,
+                    textures,
+                    combos: &combos,
+                    constants,
+                    buffers: &[],
+                    slots: &[],
+                    lazy: false,
+                },
                 bindings,
             )
         };
@@ -132,33 +162,36 @@ impl HdrBloom {
     ) {
         engine.gl.set_blend(Blend::None);
         let sizes = levels(size, self.iterations);
-        let mut chain: Vec<Target> = Vec::with_capacity(sizes.len());
-        for &(width, height) in &sizes {
-            match engine.pool.take(width, height, FORMAT) {
-                Ok(target) => chain.push(target),
+        let mut chain: [Option<Target>; MAX_LEVELS] = std::array::from_fn(|_| None);
+        let mut count = 0;
+        for &(width, height) in &*sizes {
+            match engine.pool.take(width, height, SCENE_FORMAT) {
+                Ok(target) => {
+                    chain[count] = Some(target);
+                    count += 1;
+                }
                 Err(error) => {
                     log::warn!("hdr bloom: {error}");
                     break;
                 }
             }
         }
-        if chain.is_empty() {
+        if count == 0 {
             staged.blit(to, size);
             return;
         }
         // Each pass reads four taps a texel of its source apart, diagonally.
         let run = |engine: &Engine, shade: &Shade, source: &Target, extra: Option<&crate::gpu::Texture>| {
             let (x, y) = (1.0 / source.width() as f32, 1.0 / source.height() as f32);
-            let state = LayerState {
-                mvp: Mat4::IDENTITY,
-                model: Mat4::IDENTITY,
-                color: [1.0; 3],
-                alpha: 1.0,
-                brightness: 1.0,
-                authored: frame.screen,
-                vars: [[-x, -y, x, y], [0.0; 4]],
-            };
-            let pictures = Vec::new();
+            let state = LayerState::new(
+                Mat4::IDENTITY,
+                Mat4::IDENTITY,
+                [1.0; 3],
+                1.0,
+                1.0,
+                frame.screen,
+                [[-x, -y, x, y], [0.0; 4]],
+            );
             apply(
                 &engine.gl,
                 shade,
@@ -167,27 +200,27 @@ impl HdrBloom {
                 Some(&source.texture),
                 &[extra],
                 None,
-                &pictures,
+                &[],
                 engine.white(),
             );
             engine.fullscreen.draw();
         };
-        chain[0].bind();
+        chain[0].as_ref().expect("count > 0").bind();
         run(engine, &self.bright, staged, None);
-        for level in 1..chain.len() {
-            chain[level].bind();
-            run(engine, &self.down, &chain[level - 1], None);
+        for level in 1..count {
+            chain[level].as_ref().expect("within count").bind();
+            run(engine, &self.down, chain[level - 1].as_ref().expect("within count"), None);
         }
         // Back up: each size adds itself onto the next larger one.
         engine.gl.set_blend(Blend::Additive);
-        for level in (1..chain.len()).rev() {
-            chain[level - 1].bind();
-            run(engine, &self.up, &chain[level], None);
+        for level in (1..count).rev() {
+            chain[level - 1].as_ref().expect("within count").bind();
+            run(engine, &self.up, chain[level].as_ref().expect("within count"), None);
         }
         engine.gl.set_blend(Blend::None);
         engine.gl.bind_framebuffer(to, size);
-        run(engine, &self.combine, staged, Some(&chain[0].texture));
-        for target in chain {
+        run(engine, &self.combine, staged, Some(&chain[0].as_ref().expect("count > 0").texture));
+        for target in chain[..count].iter_mut().filter_map(Option::take) {
             engine.pool.give(target);
         }
     }
@@ -199,8 +232,8 @@ mod tests {
 
     #[test]
     fn the_glow_goes_down_by_halves_as_far_as_it_is_told() {
-        assert_eq!(levels((1920, 1080), 3), [(960, 540), (480, 270), (240, 135)]);
-        assert_eq!(levels((4, 2), 8), [(2, 1), (1, 1)], "never smaller than a pixel");
+        assert_eq!(&*levels((1920, 1080), 3), &[(960, 540), (480, 270), (240, 135)]);
+        assert_eq!(&*levels((4, 2), 8), &[(2, 1), (1, 1)], "never smaller than a pixel");
     }
 
     #[test]

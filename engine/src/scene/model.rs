@@ -17,7 +17,7 @@ use crate::read::puppet::layers_from_scene;
 use crate::share::SharedModel;
 
 use super::bindings::Bindings;
-use super::draw::{Canvas, Frame, LayerState, Pictures, apply};
+use super::draw::{Canvas, Frame, LayerState, apply};
 use super::shade::{PassInput, Shade};
 use super::skeleton::Skeleton;
 
@@ -46,11 +46,12 @@ impl ModelLayer {
     /// whose meshes can be is an error.
     pub(crate) fn build(
         engine: &mut Engine,
-        files: &Files,
+        files: &Rc<Files>,
         bindings: &mut Bindings,
         object: &ModelObject,
         index: usize,
         skipped: &mut Vec<String>,
+        lazy: bool,
     ) -> Result<Self, String> {
         let shared = engine.share.model(files, &object.file)?;
         let model = &shared.model;
@@ -72,6 +73,7 @@ impl ModelLayer {
                         constants: &super::build::constants(pass),
                         buffers: &[],
                         slots: &slots,
+                        lazy,
                     },
                     bindings,
                 )?;
@@ -101,12 +103,11 @@ impl ModelLayer {
         Ok(Self { shared, surfaces, skeleton, places })
     }
 
-    /// Plays the animation layers on by `seconds` and writes this frame's bones.
+    /// Plays the animation layers on by `seconds` and writes this frame's bones and
+    /// attachment places in a single pose pass.
     pub(crate) fn update(&mut self, seconds: f32, values: &mut [Vec<f32>]) {
-        self.skeleton.update(&self.shared.model, seconds, values);
-        if !self.places.is_empty() {
-            self.skeleton.attachment_places(&self.shared.model, &mut self.places);
-        }
+        let attachments = (!self.places.is_empty()).then_some(&mut self.places);
+        self.skeleton.update_with_attachments(&self.shared.model, seconds, values, attachments);
     }
 
     /// The attachment point called `name`, by its place in the model.
@@ -127,17 +128,17 @@ impl ModelLayer {
         world: &Mat4,
         canvas: Canvas,
         background: Option<&crate::gpu::Texture>,
-        pictures: &Pictures,
+        pictures: &[super::draw::Picture],
     ) {
-        let state = LayerState {
-            mvp: frame.view_projection.mul(world),
-            model: *world,
-            color: [1.0; 3],
-            alpha: 1.0,
-            brightness: 1.0,
-            authored: frame.screen,
-            vars: [[0.0; 4]; 2],
-        };
+        let state = LayerState::new(
+            frame.view_projection.mul(world),
+            *world,
+            [1.0; 3],
+            1.0,
+            1.0,
+            frame.screen,
+            [[0.0; 4]; 2],
+        );
         canvas.bind(&engine.gl);
         for surface in &self.surfaces {
             engine.gl.set_blend(surface.blend);

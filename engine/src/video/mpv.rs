@@ -56,6 +56,10 @@ pub(crate) const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub(crate) const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub(crate) const RENDER_PARAM_FLIP_Y: c_int = 4;
 pub(crate) const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+pub(crate) const RENDER_PARAM_SW_SIZE: c_int = 17;
+pub(crate) const RENDER_PARAM_SW_FORMAT: c_int = 18;
+pub(crate) const RENDER_PARAM_SW_STRIDE: c_int = 19;
+pub(crate) const RENDER_PARAM_SW_POINTER: c_int = 20;
 pub(crate) const RENDER_UPDATE_FRAME: u64 = 1;
 /// What `Event::data` points at for [`EVENT_END_FILE`] (`mpv_event_end_file`): only its
 /// first fields are read.

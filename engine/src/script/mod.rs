@@ -48,4 +48,4 @@ mod session;
 pub use error::{ErrorKind, ScriptError};
 pub use event::{CursorEvent, Handler, MediaEvent};
 pub use host::{Datum, Environment, Field, Host, LayerId};
-pub use runtime::{Binding, Limits, Runtime, ScriptId};
+pub use runtime::{Binding, FrameSession, Limits, Runtime, ScriptId};

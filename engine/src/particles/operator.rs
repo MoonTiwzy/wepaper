@@ -190,7 +190,7 @@ impl Operator {
         match self {
             Self::Movement { gravity, drag } => {
                 let push = scale(*gravity, frame.force * dt);
-                let keep = (-drag * dt).exp();
+                let keep = if *drag == 0.0 { 1.0 } else { (-drag * dt).exp() };
                 for p in particles {
                     p.velocity = scale(add(p.velocity, push), keep);
                     p.position = add(p.position, scale(p.velocity, dt));
@@ -198,7 +198,7 @@ impl Operator {
             }
             Self::AngularMovement { force, drag } => {
                 let push = scale(*force, dt);
-                let keep = (-drag * dt).exp();
+                let keep = if *drag == 0.0 { 1.0 } else { (-drag * dt).exp() };
                 for p in particles {
                     p.angular_velocity = scale(add(p.angular_velocity, push), keep);
                     p.rotation = add(p.rotation, scale(p.angular_velocity, dt));
@@ -258,17 +258,33 @@ impl Operator {
             }
             Self::Turbulence { speed, phase, scale: field_scale, time_scale, mask } => {
                 let drift = frame.clock * time_scale * field_scale;
-                for p in particles {
-                    let offset = mix(*phase, fixed_unit(p.seed, salt));
-                    let at = [
-                        p.position[0] * field_scale + offset,
-                        p.position[1] * field_scale + offset,
-                        p.position[2] * field_scale + drift,
-                    ];
-                    let push = mix(*speed, fixed_unit(p.seed, salt ^ 0x68e3_1da4)) * frame.force * dt;
-                    let field = noise::vector(at);
-                    for axis in 0..3 {
-                        p.velocity[axis] += field[axis] * mask[axis] * push;
+                let scale_dt = frame.force * dt;
+                if mask[2] == 0.0 {
+                    for p in particles {
+                        let offset = mix(*phase, fixed_unit(p.seed, salt));
+                        let at = [
+                            p.position[0] * field_scale + offset,
+                            p.position[1] * field_scale + offset,
+                            p.position[2] * field_scale + drift,
+                        ];
+                        let push = mix(*speed, fixed_unit(p.seed, salt ^ 0x68e3_1da4)) * scale_dt;
+                        let field = noise::vector2(at);
+                        p.velocity[0] += field[0] * mask[0] * push;
+                        p.velocity[1] += field[1] * mask[1] * push;
+                    }
+                } else {
+                    for p in particles {
+                        let offset = mix(*phase, fixed_unit(p.seed, salt));
+                        let at = [
+                            p.position[0] * field_scale + offset,
+                            p.position[1] * field_scale + offset,
+                            p.position[2] * field_scale + drift,
+                        ];
+                        let push = mix(*speed, fixed_unit(p.seed, salt ^ 0x68e3_1da4)) * scale_dt;
+                        let field = noise::vector(at);
+                        p.velocity[0] += field[0] * mask[0] * push;
+                        p.velocity[1] += field[1] * mask[1] * push;
+                        p.velocity[2] += field[2] * mask[2] * push;
                     }
                 }
             }

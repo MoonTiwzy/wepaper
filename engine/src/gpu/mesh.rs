@@ -54,7 +54,7 @@ impl Mesh {
         dynamic: bool,
     ) -> Result<Self, GpuError> {
         let stride: i32 = layout.iter().map(|(_, n)| n * 4).sum();
-        let usage = if dynamic { glow::DYNAMIC_DRAW } else { glow::STATIC_DRAW };
+        let usage = if dynamic { glow::STREAM_DRAW } else { glow::STATIC_DRAW };
         // SAFETY: the context is current; attribute offsets stay within `stride`, and the
         // byte views cover exactly the slices they are made from.
         unsafe {
@@ -141,15 +141,22 @@ impl Mesh {
     /// Replaces the vertices of a dynamic mesh without indices.
     pub fn update(&mut self, vertices: &[f32]) {
         let stride: i32 = self.layout.iter().map(|(_, n)| n * 4).sum();
+        let bytes = as_bytes(vertices);
         // SAFETY: the buffer is alive; the byte view covers exactly `vertices`.
         unsafe {
             let raw = self.gl.raw();
             raw.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffer));
             if vertices.len() > self.capacity {
-                raw.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(vertices), glow::DYNAMIC_DRAW);
+                raw.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
                 self.capacity = vertices.len();
             } else {
-                raw.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, as_bytes(vertices));
+                // On hardware GPUs, orphan the previous storage so the driver does not
+                // stall waiting for the previous frame's draw to finish reading it.
+                // Software rasterisers finish synchronously and benefit from in-place writes.
+                if !self.gl.caps().software {
+                    raw.buffer_data_size(glow::ARRAY_BUFFER, (self.capacity * 4) as i32, glow::STREAM_DRAW);
+                }
+                raw.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             }
         }
         if self.indices.is_none() {

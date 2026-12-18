@@ -1,7 +1,7 @@
 //! The control socket: clients, their lines, their answers.
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -58,17 +58,19 @@ impl Server {
         Ok(Self { listener, path: path.to_owned(), clients: Vec::new() })
     }
 
-    /// The descriptors to wait on: the listener and every client.
-    pub fn fds(&self) -> Vec<RawFd> {
+    /// Appends the descriptors to wait on (the listener and every readable client) to `out`.
+    pub fn push_fds(&self, out: &mut Vec<libc::pollfd>) {
         // A client that finished writing reads as ready for ever: it is not waited on.
-        std::iter::once(self.listener.as_raw_fd())
-            .chain(self.clients.iter().flatten().filter(|c| !c.closed).map(|c| c.stream.as_raw_fd()))
-            .collect()
+        out.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        for client in self.clients.iter().flatten().filter(|c| !c.closed) {
+            out.push(libc::pollfd { fd: client.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
     }
 
-    /// Accepts new clients, reads what the connected ones sent, and returns the
-    /// complete requests among it.
-    pub fn receive(&mut self) -> Vec<Incoming> {
+    /// Accepts new clients, reads what the connected ones sent, and appends complete
+    /// requests to `incoming` (clearing it first), reusing its allocation.
+    pub fn receive_into(&mut self, incoming: &mut Vec<Incoming>) {
+        incoming.clear();
         while let Ok((stream, _)) = self.listener.accept() {
             if stream.set_nonblocking(true).is_err() {
                 continue;
@@ -87,10 +89,9 @@ impl Server {
                 None => self.clients.push(Some(client)),
             }
         }
-        let mut incoming = Vec::new();
+        let mut buffer = [0u8; 4096];
         for (index, slot) in self.clients.iter_mut().enumerate() {
             let Some(client) = slot else { continue };
-            let mut buffer = [0u8; 4096];
             // One pass takes a bounded amount from one client: a client that never stops
             // writing waits its turn like the others, and cannot grow the daemon.
             let mut taken = 0;
@@ -111,9 +112,11 @@ impl Server {
                     }
                 }
             }
-            while let Some(end) = client.received.iter().position(|&byte| byte == b'\n') {
-                let line: Vec<u8> = client.received.drain(..=end).collect();
-                let text = String::from_utf8_lossy(&line);
+            let mut consumed = 0;
+            while let Some(rel) = client.received[consumed..].iter().position(|&byte| byte == b'\n') {
+                let line = &client.received[consumed..consumed + rel];
+                consumed += rel + 1;
+                let text = String::from_utf8_lossy(line);
                 let text = text.trim();
                 if text.is_empty() {
                     continue;
@@ -128,13 +131,18 @@ impl Server {
                 client.owed += 1;
                 incoming.push(Incoming { client: index, request });
             }
+            if consumed > 0 {
+                client.received.drain(..consumed);
+                if client.received.is_empty() && client.received.capacity() > 64 * 1024 {
+                    client.received.shrink_to(4096);
+                }
+            }
             // What is left is the start of a line: longer than a line can be, it is not one.
             if client.received.len() > MAX_LINE {
                 client.gone = true;
             }
         }
         self.sweep();
-        incoming
     }
 
     /// Sends `message` to one client as a line.
@@ -187,6 +195,9 @@ impl Server {
                     }
                 }
             }
+            if client.unsent.is_empty() && client.unsent.capacity() > 64 * 1024 {
+                client.unsent.shrink_to(4096);
+            }
             if client.unsent.len() > MAX_UNSENT {
                 log::warn!("a client stopped reading and is disconnected");
                 client.gone = true;
@@ -224,14 +235,15 @@ mod tests {
 
     /// Receives until a request shows up (the kernel hands data over asynchronously).
     fn receive(server: &mut Server) -> Vec<Incoming> {
+        let mut incoming = Vec::new();
         for _ in 0..200 {
-            let incoming = server.receive();
+            server.receive_into(&mut incoming);
             if !incoming.is_empty() {
                 return incoming;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Vec::new()
+        incoming
     }
 
     #[test]
@@ -316,10 +328,11 @@ mod tests {
         let mut client = UnixStream::connect(&path).unwrap();
         client.set_nonblocking(true).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
+        let mut incoming = Vec::new();
         // Far more than a line may hold, written as fast as the socket takes it.
         for _ in 0..200 {
             let _ = client.write(&chunk);
-            server.receive();
+            server.receive_into(&mut incoming);
             let held = server.clients.iter().flatten().map(|c| c.received.len()).max().unwrap_or(0);
             assert!(held <= 2 * MAX_LINE + chunk.len(), "the daemon held {held} bytes of one line");
         }
@@ -334,5 +347,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         std::os::unix::net::UnixListener::bind(&path).map(drop).unwrap();
         assert!(Server::bind(&path).is_ok(), "a socket nobody answers on is taken over");
+    }
+
+    #[test]
+    fn push_fds_and_receive_into_reuse_buffers() {
+        let (mut server, path) = server("reuse");
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(b"{\"cmd\":\"version\"}\n").unwrap();
+        let mut incoming = Vec::with_capacity(4);
+        for _ in 0..200 {
+            server.receive_into(&mut incoming);
+            if !incoming.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(incoming.len(), 1);
+        let mut fds = Vec::with_capacity(4);
+        server.push_fds(&mut fds);
+        assert_eq!(fds.len(), 2, "listener + connected client");
+        assert!(fds.iter().all(|p| p.events == libc::POLLIN));
     }
 }

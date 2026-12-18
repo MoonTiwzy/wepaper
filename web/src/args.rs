@@ -24,6 +24,8 @@ usage: wepaper-web --dir <wallpaper folder> --output <output name> [options]
                            over what was on the output before (default: 0.5; 0: at once)
   --property <name=json>   a user property's value; may be repeated
   --passthrough            the page gets no pointer input
+  --cpu, --software        render entirely on the CPU without using the GPU or VRAM
+  --threads <n>            cap software painting threads (1..=16; 0: auto)
   --frames <WxH>           for a device: no surface anybody sees; the page is drawn at
                            this size and its frames are written as raw RGB
   --frames-fd <n>          the descriptor the frames are written to (default: 3)
@@ -59,6 +61,10 @@ pub struct Args {
     pub properties: Vec<(String, Value)>,
     /// Whether pointer input goes past the page.
     pub passthrough: bool,
+    /// Render strictly on CPU without opening GPU/EGL/Vulkan/dmabuf.
+    pub cpu: bool,
+    /// Optional software painting thread cap (`None`: automatic).
+    pub threads: Option<u32>,
 }
 
 /// A command line that parsed.
@@ -85,6 +91,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
     let mut fade = 0.5;
     let mut overrides = Vec::new();
     let mut passthrough = false;
+    let mut cpu = false;
+    let mut threads = None;
     let mut frames = None;
     let mut frames_fd = 3;
 
@@ -128,6 +136,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
                 overrides.push(properties::parse_override(&text(&mut parser, "--property")?)?)
             }
             Long("passthrough") => passthrough = true,
+            Long("cpu") | Long("software") => cpu = true,
+            Long("threads") => {
+                let value = text(&mut parser, "--threads")?;
+                threads = match value.parse::<u32>() {
+                    Ok(0) => None,
+                    Ok(n) if n <= 16 => Some(n),
+                    _ => return Err(format!("--threads wants 0 to 16, not \"{value}\"")),
+                };
+            }
             Long("frames") => {
                 let value = text(&mut parser, "--frames")?;
                 frames = Some(
@@ -171,6 +188,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation
         fade,
         properties: overrides,
         passthrough,
+        cpu,
+        threads,
         frames,
     }))
 }
@@ -213,9 +232,21 @@ mod tests {
                 fade: 0.5,
                 properties: Vec::new(),
                 passthrough: false,
+                cpu: false,
+                threads: None,
                 frames: None,
             }
         );
+    }
+
+    #[test]
+    fn cpu_and_threads_options_parse() {
+        let a = run(&["--dir", "/w", "--output", "DP-1", "--cpu", "--threads", "2"]);
+        assert!(a.cpu && a.threads == Some(2));
+        let b = run(&["--dir", "/w", "--output", "DP-1", "--software", "--threads", "0"]);
+        assert!(b.cpu && b.threads.is_none());
+        assert!(parse_line(&["--dir", "/w", "--output", "DP-1", "--threads", "17"]).is_err());
+        assert!(parse_line(&["--dir", "/w", "--output", "DP-1", "--threads", "many"]).is_err());
     }
 
     #[test]

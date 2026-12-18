@@ -184,6 +184,7 @@ pub struct ParticleDef {
     animation: AnimationMode,
     sequence_multiplier: f32,
     pub(crate) emitters: Vec<Emitter>,
+    pub(crate) burst_only: bool,
     pub(crate) initializers: Vec<Initializer>,
     pub(crate) operators: Vec<Operator>,
     pub(crate) renderer: RendererDef,
@@ -260,6 +261,8 @@ impl ParticleDef {
             })
             .collect();
 
+        let emitters = components(doc, "emitter", Emitter::parse);
+        let burst_only = emitters.iter().all(Emitter::is_burst_only);
         Ok(Self {
             material,
             max_count: (number(doc, "maxcount", 100.0).max(1.0) as usize).min(MOST_PARTICLES),
@@ -271,7 +274,8 @@ impl ParticleDef {
                 _ => AnimationMode::Sequence,
             },
             sequence_multiplier: number(doc, "sequencemultiplier", 1.0),
-            emitters: components(doc, "emitter", Emitter::parse),
+            emitters,
+            burst_only,
             initializers: components(doc, "initializer", Initializer::parse),
             operators: components(doc, "operator", Operator::parse),
             renderer,
@@ -342,6 +346,16 @@ impl ParticleDef {
     /// The control points as the document (and the instance override) set them up.
     pub fn control_points(&self) -> &[ControlPointDef; 8] {
         &self.control_points
+    }
+
+    /// Whether any control point's offset is given in world (scene) space.
+    pub fn has_world_control_points(&self) -> bool {
+        self.control_points.iter().any(|cp| cp.world_space)
+    }
+
+    /// Whether any control point follows the pointer.
+    pub fn uses_pointer(&self) -> bool {
+        self.control_points.iter().any(|cp| cp.follows_pointer)
     }
 
     /// Whether particles stay where they were born when the system moves.

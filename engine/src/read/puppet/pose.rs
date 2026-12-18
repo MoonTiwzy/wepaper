@@ -20,6 +20,15 @@ pub struct PlayingLayer {
     pub additive: bool,
 }
 
+/// Reusable working buffers for [`super::Puppet::pose_into`], eliminating per-frame
+/// heap allocations when evaluating skeletal poses.
+#[derive(Debug, Clone, Default)]
+pub struct PoseScratch {
+    parts: Vec<[f32; 9]>,
+    local: Vec<Mat4>,
+    world: Vec<Mat4>,
+}
+
 /// What posing needs of a skeleton, worked out once.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Rig {
@@ -52,8 +61,15 @@ impl Rig {
     /// Writes a 4x3 matrix a bone: from where a vertex is in the mesh to where the
     /// pose puts it.
     pub(super) fn pose(&self, animations: &[Animation], layers: &[PlayingLayer], out: &mut Vec<f32>) {
+        let posed = self.posed(animations, layers);
+        self.write_skin_matrices(&posed, out);
+    }
+
+    /// Writes skinning 4x3 matrices (12 floats per bone) from already-computed world bone transforms.
+    pub(super) fn write_skin_matrices(&self, posed: &[Mat4], out: &mut Vec<f32>) {
         out.clear();
-        for (posed, inverse_bind) in self.posed(animations, layers).iter().zip(&self.inverse_bind) {
+        out.reserve(self.inverse_bind.len() * 12);
+        for (posed, inverse_bind) in posed.iter().zip(&self.inverse_bind) {
             let skin = posed.mul(inverse_bind).0;
             for column in 0..4 {
                 out.extend_from_slice(&skin[column * 4..column * 4 + 3]);
@@ -63,31 +79,45 @@ impl Rig {
 
     /// Every bone where the layers put it, in the space of the mesh.
     pub(super) fn posed(&self, animations: &[Animation], layers: &[PlayingLayer]) -> Vec<Mat4> {
+        let mut scratch = PoseScratch::default();
+        self.posed_into(animations, layers, &mut scratch);
+        scratch.world
+    }
+
+    /// Evaluates world bone transforms into `scratch` without allocating after warmup.
+    pub(super) fn posed_into<'a>(
+        &self,
+        animations: &[Animation],
+        layers: &[PlayingLayer],
+        scratch: &'a mut PoseScratch,
+    ) -> &'a [Mat4] {
         // A puppet cut from a sheet of parts is bound where the parts lie in the
         // picture and rests where they are put together: its second pose.
-        let mut parts = self.reference.clone();
+        scratch.parts.clear();
+        scratch.parts.extend_from_slice(&self.reference);
         for layer in layers {
             let Some((animation, frame)) = playing(animations, layer) else { continue };
-            for (bone, track) in animation.tracks.iter().enumerate().take(parts.len()) {
+            for (bone, track) in animation.tracks.iter().enumerate().take(scratch.parts.len()) {
                 let Some(keyframe) = track.at(frame) else { continue };
-                let from = if layer.additive { self.reference[bone] } else { parts[bone] };
-                for ((part, to), from) in parts[bone].iter_mut().zip(keyframe.floats()).zip(from) {
+                let from = if layer.additive { self.reference[bone] } else { scratch.parts[bone] };
+                for ((part, to), from) in scratch.parts[bone].iter_mut().zip(keyframe.floats()).zip(from) {
                     *part += layer.blend * (to - from);
                 }
             }
         }
         // A bone nothing moved keeps its bind matrix bit for bit, so the mesh at rest
         // is exactly the mesh in the file.
-        let local: Vec<Mat4> = parts
-            .iter()
-            .enumerate()
-            .map(
-                |(bone, parts)| {
-                    if *parts == self.bind_parts[bone] { self.bind[bone] } else { put_together(parts) }
-                },
-            )
-            .collect();
-        in_layer(&self.parents, &local)
+        scratch.local.clear();
+        scratch.local.reserve(scratch.parts.len());
+        for (bone, parts) in scratch.parts.iter().enumerate() {
+            scratch.local.push(if *parts == self.bind_parts[bone] {
+                self.bind[bone]
+            } else {
+                put_together(parts)
+            });
+        }
+        in_layer_into(&self.parents, &scratch.local, &mut scratch.world);
+        &scratch.world
     }
 
     /// Writes how opaque every bone is.
@@ -121,7 +151,14 @@ fn playing<'a>(animations: &'a [Animation], layer: &PlayingLayer) -> Option<(&'a
 
 /// Every bone's transform relative to the layer, from the ones relative to the parent.
 fn in_layer(parents: &[Option<usize>], local: &[Mat4]) -> Vec<Mat4> {
-    let mut world: Vec<Mat4> = Vec::with_capacity(local.len());
+    let mut world = Vec::with_capacity(local.len());
+    in_layer_into(parents, local, &mut world);
+    world
+}
+
+fn in_layer_into(parents: &[Option<usize>], local: &[Mat4], world: &mut Vec<Mat4>) {
+    world.clear();
+    world.reserve(local.len());
     for (bone, local) in local.iter().enumerate() {
         // Parents come before their children: the reader makes anything else a root.
         let transform = match parents[bone].and_then(|parent| world.get(parent)) {
@@ -130,7 +167,6 @@ fn in_layer(parents: &[Option<usize>], local: &[Mat4]) -> Vec<Mat4> {
         };
         world.push(transform);
     }
-    world
 }
 
 /// The matrix of a keyframe's nine numbers: scale, then rotation, then the move.
@@ -193,5 +229,32 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-5),
             "{plain:?}"
         );
+    }
+
+    #[test]
+    fn posed_into_matches_posed_and_reuses_scratch() {
+        let bones = vec![
+            Bone {
+                name: String::new(),
+                parent: None,
+                bind: Mat4::translation([1.0, 2.0, 0.0]),
+                simulation: String::new(),
+            },
+            Bone {
+                name: String::new(),
+                parent: Some(0),
+                bind: Mat4::translation([3.0, 0.0, 0.0]),
+                simulation: String::new(),
+            },
+        ];
+        let rig = Rig::new(&bones, None);
+        let direct = rig.posed(&[], &[]);
+        let mut scratch = PoseScratch::default();
+        let first = rig.posed_into(&[], &[], &mut scratch).to_vec();
+        assert_eq!(direct, first);
+        let ptr = scratch.world.as_ptr();
+        let second = rig.posed_into(&[], &[], &mut scratch);
+        assert_eq!(direct.as_slice(), second);
+        assert_eq!(scratch.world.as_ptr(), ptr);
     }
 }
